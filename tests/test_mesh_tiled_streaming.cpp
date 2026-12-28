@@ -486,8 +486,18 @@ TEST(MeshTiledStreamingTest, TwoPhaseUpperMacroPyramidRoundTripsOsgbReaderAndCan
         ASSERT_TRUE(ps_res.has_value()) << ps_res.error();
         ASSERT_TRUE((*ps_res)->write_rgb_encode_jpeg(0u, solid_rgb.data(), 16, 16, 90).has_value());
         up.node.mesh.uvs.assign(up.node.mesh.vertices.size(), glm::vec2(0.5f, 0.5f));
-        up.node.mesh.face_page.assign(up.node.mesh.faces.size(), 0);
-        ASSERT_TRUE(writer.write_upper_pyramid_node(up.node, up.child_rel_paths, **ps_res, 0u).has_value());
+        up.node.mesh.face_page.assign(up.node.mesh.faces.size(), 0u);
+        glm::dvec3 parent_origin(0.0);
+        for (const auto& pnode : pyr_res->upper_nodes) {
+            for (const std::string& child_rel : pnode.child_rel_paths) {
+                if (child_rel == up.data_rel_path) {
+                    parent_origin = pnode.node.local_origin;
+                }
+            }
+        }
+        ASSERT_TRUE(
+            writer.write_upper_pyramid_node(up.node, parent_origin, up.child_rel_paths, **ps_res, 0u)
+                .has_value());
         (*ps_res)->release();
     }
 

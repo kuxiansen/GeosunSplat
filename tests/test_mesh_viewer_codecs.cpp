@@ -942,12 +942,26 @@ namespace {
         EXPECT_FLOAT_EQ(plod.inline_range_max, 640.0f);
         ASSERT_EQ(plod.external_children.size(), 2u);
         EXPECT_FLOAT_EQ(plod.external_children[0].range_min, 640.0f);
-        for (const auto& child : plod.external_children) {
-            const auto child_tile = mesh::read_osgb_tile(child.file_path);
+        const glm::dvec3 child_origins[2] = {
+            root_origin + glm::dvec3(-5.0, 0.0, 0.0),
+            root_origin + glm::dvec3(5.0, 0.0, 0.0),
+        };
+        for (std::size_t ci = 0u; ci < plod.external_children.size(); ++ci) {
+            // PagedLOD children are streamed with the parent's accumulated world transform;
+            // OSG composes transforms across files, so the leaf geometry must land at its
+            // absolute world origin rather than at the file-local translation.
+            const auto child_tile =
+                mesh::read_osgb_tile(plod.external_children[ci].file_path, plod.world_transform);
             ASSERT_TRUE(child_tile.has_value()) << child_tile.error();
             EXPECT_EQ(child_tile->osg_version, 91u);
-            EXPECT_EQ(child_tile->batches.size(), 1u);
+            ASSERT_EQ(child_tile->batches.size(), 1u);
             EXPECT_TRUE(child_tile->paged_lods.empty());
+            const glm::dvec3& expected = child_origins[ci];
+            EXPECT_DOUBLE_EQ(child_tile->batches[0].local_origin.x, expected.x);
+            EXPECT_DOUBLE_EQ(child_tile->batches[0].local_origin.y, expected.y);
+            EXPECT_DOUBLE_EQ(child_tile->batches[0].local_origin.z, expected.z);
+            EXPECT_NEAR(child_tile->world_aabb_min.x, expected.x - 1.0, 1e-4);
+            EXPECT_NEAR(child_tile->world_aabb_max.x, expected.x + 1.0, 1e-4);
         }
 
         // Verify shared object_id texture deduplication across two drawables in one Geode.

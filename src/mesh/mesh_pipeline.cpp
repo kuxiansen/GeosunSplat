@@ -657,6 +657,9 @@ namespace geosun::splat::mesh {
             int max_macro_tree_depth = 0;
 
             const std::size_t num_tiles = store.macro_tiles().size();
+            // With more than four macro-tiles the export adds an upper pyramid layer above them, so
+            // macro-root files must not be finalized until that pyramid's origins are known.
+            const bool defer_macro_root_transform = num_tiles > 4u;
             for (std::size_t ti = 0u; ti < num_tiles; ++ti) {
                 if (stop.stop_requested()) {
                     return std::unexpected("Mesh tiled streaming pipeline cancelled");
@@ -946,7 +949,8 @@ namespace geosun::splat::mesh {
                         macro_root_inputs.back().sphere_radius = updated_root.sphere_radius;
                     }
 
-                    if (auto wr = osgb_writer->write_macro_tile_subtree(tile_tree, *tile_ps, tile_page_offsets, stop);
+                    if (auto wr = osgb_writer->write_macro_tile_subtree(
+                            tile_tree, *tile_ps, tile_page_offsets, stop, defer_macro_root_transform);
                         !wr) {
                         return std::unexpected(wr.error());
                     }
@@ -997,6 +1001,27 @@ namespace geosun::splat::mesh {
                 // Phase 2: bake & write each synthesized upper-pyramid node (empty when <= 4 macro-tiles).
                 std::unordered_map<std::string, std::pair<glm::dvec3, double>> published_spheres;
                 published_spheres.reserve(pyramid.upper_nodes.size());
+                // OSG accumulates MatrixTransform matrices down the graph, so every pyramid node
+                // file must be translated relative to the pyramid node that references it.
+                std::unordered_map<std::string, glm::dvec3> pyramid_parent_origin;
+                pyramid_parent_origin.reserve(pyramid.upper_nodes.size());
+                for (const UpperPyramidNode& pnode : pyramid.upper_nodes) {
+                    for (const std::string& child_rel : pnode.child_rel_paths) {
+                        pyramid_parent_origin[child_rel] = pnode.node.local_origin;
+                    }
+                }
+                if (defer_macro_root_transform) {
+                    std::unordered_map<std::string, glm::dvec3> macro_parent_origin;
+                    macro_parent_origin.reserve(pyramid_parent_origin.size());
+                    for (const auto& [rel_path, origin] : pyramid_parent_origin) {
+                        const auto slash = rel_path.find('/');
+                        macro_parent_origin[slash == std::string::npos ? rel_path
+                                                                      : rel_path.substr(0, slash)] = origin;
+                    }
+                    if (auto fr = osgb_writer->finalize_deferred_macro_roots(macro_parent_origin); !fr) {
+                        return std::unexpected(fr.error());
+                    }
+                }
                 for (std::size_t ui = 0u; ui < pyramid.upper_nodes.size(); ++ui) {
                     if (stop.stop_requested()) {
                         return std::unexpected("Mesh upper-pyramid export cancelled");
@@ -1095,7 +1120,14 @@ namespace geosun::splat::mesh {
                         published_spheres[up.data_rel_path] = {up.node.sphere_center, up.node.sphere_radius};
                     }
                     if (auto wr = osgb_writer->write_upper_pyramid_node(
-                            up.node, up.child_rel_paths, *up_ps, 0u, stop);
+                            up.node,
+                            pyramid_parent_origin.contains(up.data_rel_path)
+                                ? pyramid_parent_origin[up.data_rel_path]
+                                : glm::dvec3(0.0),
+                            up.child_rel_paths,
+                            *up_ps,
+                            0u,
+                            stop);
                         !wr) {
                         return std::unexpected(wr.error());
                     }

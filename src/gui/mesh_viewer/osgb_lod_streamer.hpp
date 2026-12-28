@@ -95,6 +95,7 @@ namespace geosun::splat::gui {
         };
 
         struct PagedLodGroup {
+            glm::dmat4 world_transform{1.0};
             glm::dvec3 world_center{0.0};
             double world_radius = 0.0;
             bool has_sphere = false;
@@ -107,6 +108,9 @@ namespace geosun::splat::gui {
 
         struct Node {
             std::filesystem::path file_path;
+            // Accumulated world transform of the parent PagedLOD node that streams this file;
+            // passed to `read_osgb_tile` so cross-file transforms are composed like OSG does.
+            glm::dmat4 parent_world{1.0};
             NodeState state = NodeState::Unloaded;
             GpuTileHandle gpu_handle = 0;
             std::size_t gpu_bytes = 0;
@@ -139,6 +143,7 @@ namespace geosun::splat::gui {
             NodeId node_id = 0;
             std::uint64_t generation = 0;
             std::filesystem::path path;
+            glm::dmat4 parent_world{1.0};
             int lod_depth = 0;
             double priority = 0.0;
         };
@@ -183,7 +188,10 @@ namespace geosun::splat::gui {
         void stop_workers() noexcept;
         bool release_orphans(IGpuTileUploader& uploader);
         void reset_scene_locked_or_orphaned(IGpuTileUploader* uploader);
-        NodeId get_or_create_node(const std::filesystem::path& path, int lod_depth);
+        NodeId get_or_create_node(
+            const std::filesystem::path& path,
+            int lod_depth,
+            const glm::dmat4& parent_world = glm::dmat4{1.0});
         void enqueue_node(NodeId id, int lod_depth, double priority, std::vector<WorkJob>& batch);
         void flush_enqueue_batch(std::vector<WorkJob>& batch);
         void drain_completed_jobs(bool& failed_any, bool& state_changed);

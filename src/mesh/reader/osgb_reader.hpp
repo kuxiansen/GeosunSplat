@@ -123,7 +123,12 @@ namespace geosun::splat::mesh {
 
     // Parses a single OSG binary `.osgb` tile (versions 80..115, optional binary brackets,
     // zlib/gzip compression capped at 512 MiB, Rgba8 and DXT1/DXT5 BC1/BC3 textures with mipmaps).
+    // `parent_world` is the accumulated world transform of the PagedLOD that streams this file;
+    // it is composed with the tile's own MatrixTransform chain so `OsgbDrawBatch::world_transform`,
+    // `OsgbPagedLodInfo::world_center/world_radius` and `OsgbPagedLodInfo::world_transform` are
+    // always absolute world values (OSG accumulates transforms down the whole graph, across files).
     [[nodiscard]] std::expected<OsgbParsedTile, std::string> read_osgb_tile(
-        const std::filesystem::path& osgb_path);
+        const std::filesystem::path& osgb_path,
+        const glm::dmat4& parent_world = glm::dmat4{1.0});
 
 } // namespace geosun::splat::mesh

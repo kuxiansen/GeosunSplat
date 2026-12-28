@@ -1069,15 +1069,20 @@ namespace geosun::splat::mesh {
                 const std::vector<std::uint8_t>& data,
                 const std::uint32_t version,
                 const std::uint32_t attributes,
-                std::filesystem::path base_dir)
+                std::filesystem::path base_dir,
+                glm::dmat4 parent_world)
                 : data_(data),
                   version_(version),
                   use_brackets_((attributes & kAttrBinaryBrackets) != 0u),
                   attributes_(attributes),
-                  base_dir_(std::move(base_dir)) {}
+                  base_dir_(std::move(base_dir)),
+                  parent_world_(std::move(parent_world)) {}
 
             [[nodiscard]] std::expected<OsgbParsedTile, std::string> parse() {
                 tile_.osg_version = version_;
+                if (!is_finite_dmat4(parent_world_)) {
+                    return std::unexpected("Non-finite parent transform for OSGB tile");
+                }
 
                 if ((attributes_ & kAttrCustomDomains) != 0u) {
                     std::int32_t num_domains = 0;
@@ -1100,7 +1105,7 @@ namespace geosun::splat::mesh {
                     }
                 }
 
-                if (auto r = read_scene_object(glm::dmat4{1.0}, -1, 0); !r) {
+                if (auto r = read_scene_object(parent_world_, -1, 0); !r) {
                     return std::unexpected(r.error());
                 }
 
@@ -3448,6 +3453,7 @@ namespace geosun::splat::mesh {
             bool use_brackets_ = false;
             std::uint32_t attributes_ = 0u;
             std::filesystem::path base_dir_;
+            glm::dmat4 parent_world_{1.0};
             std::vector<BracketFrame> brackets_;
             OsgbParsedTile tile_;
             // Unified OSG _identifierMap namespace for all osg::Object subclasses
@@ -3860,7 +3866,8 @@ namespace geosun::splat::mesh {
     }
 
     std::expected<OsgbParsedTile, std::string> read_osgb_tile(
-        const std::filesystem::path& osgb_path) {
+        const std::filesystem::path& osgb_path,
+        const glm::dmat4& parent_world) {
         static_assert(std::endian::native == std::endian::little,
                       "read_osgb_tile assumes little-endian host");
 
@@ -3944,7 +3951,7 @@ namespace geosun::splat::mesh {
                 "Unsupported OSGB compressor '{}' in '{}'", compressor, core::path_to_utf8(osgb_path)));
         }
 
-        OsgBinaryReader reader(payload, version, attributes, osgb_path.parent_path());
+        OsgBinaryReader reader(payload, version, attributes, osgb_path.parent_path(), parent_world);
         auto parsed = reader.parse();
         if (!parsed) {
             return std::unexpected(std::format(

@@ -802,12 +802,34 @@ namespace geosun::splat::mesh {
             return {};
         }
 
+        // OSG accumulates MatrixTransform matrices down the scene graph, but HlodNode::local_origin
+        // is an absolute world ENU AABB center. Each node file therefore has to store its transform
+        // relative to its parent file, otherwise every level below the macro root is translated by
+        // the sum of its ancestors' origins.
+        [[nodiscard]] std::vector<int> build_parent_indices(const HlodTree& tree) {
+            std::vector<int> parent_of(tree.nodes.size(), -1);
+            for (std::size_t p = 0; p < tree.nodes.size(); ++p) {
+                for (const int child : tree.nodes[p].children) {
+                    if (child >= 0 && static_cast<std::size_t>(child) < parent_of.size()) {
+                        parent_of[static_cast<std::size_t>(child)] = static_cast<int>(p);
+                    }
+                }
+            }
+            return parent_of;
+        }
+
         [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_hlod_node(
             const HlodTree& tree,
             const int node_idx,
+            const std::vector<int>& parent_of,
             const std::size_t node_page_offset,
             const PageStore& page_store) {
             const HlodNode& node = tree.nodes[static_cast<std::size_t>(node_idx)];
+            const int parent_idx = parent_of[static_cast<std::size_t>(node_idx)];
+            const glm::dvec3 parent_origin =
+                parent_idx >= 0 ? tree.nodes[static_cast<std::size_t>(parent_idx)].local_origin
+                                : glm::dvec3(0.0);
+            const glm::dvec3 node_relative_origin = node.local_origin - parent_origin;
             auto groups_res = build_node_geometries(node);
             if (!groups_res) {
                 return std::unexpected(groups_res.error());
@@ -883,7 +905,7 @@ namespace geosun::splat::mesh {
 
             // Transform::ReferenceFrame and MatrixTransform::Matrix follow Group::Children.
             w.write_pod(kReferenceFrameRelative);
-            w.write_translation_matrix(node.local_origin);
+            w.write_translation_matrix(node_relative_origin);
             return std::vector<std::uint8_t>(w.buffer());
         }
 
@@ -1208,6 +1230,7 @@ namespace geosun::splat::mesh {
         }
 
         const std::size_t total_nodes = plan.reachable_nodes.size();
+        const std::vector<int> parent_of = build_parent_indices(tree);
         std::atomic<bool> failed{false};
         std::atomic<std::size_t> written_count{0u};
         std::mutex err_mutex;
@@ -1233,7 +1256,8 @@ namespace geosun::splat::mesh {
                     const auto node_u = static_cast<std::size_t>(node_idx);
                     const HlodNode& node = tree.nodes[node_u];
 
-                    auto bytes_res = serialize_hlod_node(tree, node_idx, plan.page_offsets[node_u], page_store);
+                    auto bytes_res = serialize_hlod_node(
+                        tree, node_idx, parent_of, plan.page_offsets[node_u], page_store);
                     if (!bytes_res) {
                         std::lock_guard<std::mutex> lk(err_mutex);
                         if (first_error.empty()) {
@@ -1479,9 +1503,11 @@ namespace geosun::splat::mesh {
 
         [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_upper_pyramid_node_bytes(
             const HlodNode& node,
+            const glm::dvec3& parent_origin,
             const std::span<const std::string> child_data_rel_paths,
             const std::size_t node_page_offset,
             const PageStore& page_store) {
+            const glm::dvec3 node_relative_origin = node.local_origin - parent_origin;
             if (!is_safe_osgb_id(node.id)) {
                 return std::unexpected(std::format("Invalid upper pyramid OSGB node id '{}'", node.id));
             }
@@ -1588,7 +1614,7 @@ namespace geosun::splat::mesh {
             }
 
             w.write_pod(kReferenceFrameRelative);
-            w.write_translation_matrix(node.local_origin);
+            w.write_translation_matrix(node_relative_origin);
             return std::vector<std::uint8_t>(w.buffer());
         }
 
@@ -1784,7 +1810,8 @@ namespace geosun::splat::mesh {
         const HlodTree& tile_tree,
         const PageStore& page_store,
         const std::span<const std::size_t> node_page_offsets,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const bool defer_root_transform) {
         if (!active_) {
             return std::unexpected("OsgbStreamingWriter is not active");
         }
@@ -1817,6 +1844,7 @@ namespace geosun::splat::mesh {
         std::atomic<bool> failed{false};
         std::mutex err_mutex;
         std::string first_error;
+        const std::vector<int> parent_of = build_parent_indices(tile_tree);
 
         tbb::parallel_for(
             tbb::blocked_range<std::size_t>(0u, plan.reachable_nodes.size(), 1u),
@@ -1838,7 +1866,7 @@ namespace geosun::splat::mesh {
                     const HlodNode& node = tile_tree.nodes[node_u];
 
                     auto bytes_res = serialize_hlod_node(
-                        tile_tree, node_idx, plan.page_offsets[node_u], page_store);
+                        tile_tree, node_idx, parent_of, plan.page_offsets[node_u], page_store);
                     if (!bytes_res) {
                         std::lock_guard<std::mutex> lk(err_mutex);
                         if (first_error.empty()) {
@@ -1851,7 +1879,45 @@ namespace geosun::splat::mesh {
                     const std::filesystem::path node_path =
                         pending_data_ / core::utf8_to_path(plan.node_macro_dir[node_u]) /
                         core::utf8_to_path(node.id + ".osgb");
-                    if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
+                    const bool is_deferred_root = defer_root_transform &&
+                        !tile_tree.macro_roots.empty() &&
+                        tile_tree.macro_roots.front() == node_idx;
+                    if (is_deferred_root) {
+                        // Keep the uncompressed stream so `finalize_deferred_macro_roots` can rewrite
+                        // the trailing MatrixTransform once the pyramid parent origin is known.
+                        std::filesystem::path raw_path = node_path;
+                        raw_path += ".raw";
+                        std::ofstream raw_out;
+                        if (!core::open_file_for_write(raw_path, std::ios::binary | std::ios::trunc, raw_out) ||
+                            !raw_out) {
+                            std::lock_guard<std::mutex> lk(err_mutex);
+                            if (first_error.empty()) {
+                                first_error = std::format(
+                                    "Failed to open deferred macro root '{}'",
+                                    core::path_to_utf8(raw_path));
+                            }
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        raw_out.write(reinterpret_cast<const char*>(bytes_res->data()),
+                                      static_cast<std::streamsize>(bytes_res->size()));
+                        if (!raw_out) {
+                            std::lock_guard<std::mutex> lk(err_mutex);
+                            if (first_error.empty()) {
+                                first_error = std::format(
+                                    "Failed to write deferred macro root '{}'",
+                                    core::path_to_utf8(raw_path));
+                            }
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        raw_out.close();
+                        {
+                            std::lock_guard<std::mutex> lk(err_mutex);
+                            deferred_roots_.push_back(
+                                DeferredRootFile{node.id, raw_path, node_path, node.local_origin});
+                        }
+                    } else if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
                         std::lock_guard<std::mutex> lk(err_mutex);
                         if (first_error.empty()) {
                             first_error = wr.error();
@@ -1868,12 +1934,55 @@ namespace geosun::splat::mesh {
         return {};
     }
 
+    std::expected<void, std::string> OsgbStreamingWriter::finalize_deferred_macro_roots(
+        const std::unordered_map<std::string, glm::dvec3>& parent_origin_by_macro_id) {
+        for (const DeferredRootFile& deferred : deferred_roots_) {
+            std::ifstream in(deferred.raw_path, std::ios::binary | std::ios::ate);
+            if (!in) {
+                return std::unexpected(std::format(
+                    "Failed to open deferred macro root '{}'", core::path_to_utf8(deferred.raw_path)));
+            }
+            const auto size = static_cast<std::size_t>(in.tellg());
+            in.seekg(0);
+            std::vector<std::uint8_t> payload(size);
+            in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(size));
+            if (!in) {
+                return std::unexpected(std::format(
+                    "Failed to read deferred macro root '{}'", core::path_to_utf8(deferred.raw_path)));
+            }
+
+            const auto parent_it = parent_origin_by_macro_id.find(deferred.macro_id);
+            const glm::dvec3 parent_origin =
+                parent_it == parent_origin_by_macro_id.end() ? glm::dvec3(0.0) : parent_it->second;
+            OsgV91Writer matrix_writer;
+            matrix_writer.write_translation_matrix(deferred.origin - parent_origin);
+            const std::vector<std::uint8_t>& matrix_bytes = matrix_writer.buffer();
+            if (payload.size() < matrix_bytes.size()) {
+                return std::unexpected(std::format(
+                    "Deferred macro root '{}' payload too small to patch", deferred.macro_id));
+            }
+            std::memcpy(payload.data() + (payload.size() - matrix_bytes.size()),
+                        matrix_bytes.data(),
+                        matrix_bytes.size());
+
+            if (auto wr = write_gzip_osgb_file(deferred.final_path, payload); !wr) {
+                return std::unexpected(wr.error());
+            }
+            std::error_code ec;
+            std::filesystem::remove(deferred.raw_path, ec);
+        }
+        deferred_roots_.clear();
+        return {};
+    }
+
     std::expected<void, std::string> OsgbStreamingWriter::write_upper_pyramid_node(
         const HlodNode& node,
+        const glm::dvec3& parent_origin,
         const std::span<const std::string> child_data_rel_paths,
         const PageStore& page_store,
         const std::size_t node_page_offset,
         const std::stop_token stop) {
+        const glm::dvec3 node_relative_origin = node.local_origin - parent_origin;
         if (!active_) {
             return std::unexpected("OsgbStreamingWriter is not active");
         }
@@ -1881,7 +1990,7 @@ namespace geosun::splat::mesh {
             return std::unexpected("OSGB export cancelled");
         }
         auto bytes_res = serialize_upper_pyramid_node_bytes(
-            node, child_data_rel_paths, node_page_offset, page_store);
+            node, parent_origin, child_data_rel_paths, node_page_offset, page_store);
         if (!bytes_res) {
             return std::unexpected(bytes_res.error());
         }

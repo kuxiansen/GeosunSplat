@@ -185,7 +185,7 @@ namespace geosun::splat::gui {
                 ++inflight_count_;
             }
 
-            auto decoded = mesh::read_osgb_tile(job.path);
+            auto decoded = mesh::read_osgb_tile(job.path, job.parent_world);
 
             {
                 std::lock_guard<std::mutex> lock(worker_mutex_);
@@ -288,7 +288,8 @@ namespace geosun::splat::gui {
 
     OsgbLodStreamer::NodeId OsgbLodStreamer::get_or_create_node(
         const std::filesystem::path& path,
-        const int lod_depth) {
+        const int lod_depth,
+        const glm::dmat4& parent_world) {
         const std::string key = make_path_key(path);
         if (const auto it = path_to_id_.find(key); it != path_to_id_.end()) {
             Node& existing = nodes_[it->second];
@@ -298,6 +299,7 @@ namespace geosun::splat::gui {
         const NodeId id = nodes_.size();
         Node node;
         node.file_path = path;
+        node.parent_world = parent_world;
         node.lod_depth = lod_depth;
         nodes_.push_back(std::move(node));
         path_to_id_.emplace(key, id);
@@ -373,6 +375,7 @@ namespace geosun::splat::gui {
             .node_id = id,
             .generation = 0u, // stamped under worker_mutex_
             .path = n.file_path,
+            .parent_world = n.parent_world,
             .lod_depth = lod_depth,
             .priority = priority,
         });
@@ -461,6 +464,7 @@ namespace geosun::splat::gui {
 
         for (const mesh::OsgbPagedLodInfo& src : paged_lods) {
             PagedLodGroup grp;
+            grp.world_transform = src.world_transform;
             grp.world_center = src.world_center;
             grp.world_radius = src.world_radius;
             grp.has_sphere =
@@ -475,7 +479,9 @@ namespace geosun::splat::gui {
                 if (ext.file_path.empty()) {
                     continue;
                 }
-                const NodeId cid = get_or_create_node(ext.file_path, child_depth);
+                // OSG composes the PagedLOD's own world transform onto the streamed child file
+                // content, so the child tile must be decoded with it as the parent transform.
+                const NodeId cid = get_or_create_node(ext.file_path, child_depth, src.world_transform);
                 grp.children.push_back(ChildEdge{
                     .node_id = cid,
                     .range_min = ext.range_min,

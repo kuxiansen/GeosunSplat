@@ -88,10 +88,19 @@ namespace geosun::splat::mesh {
             const HlodTree& tile_tree,
             const PageStore& page_store,
             std::span<const std::size_t> node_page_offsets,
-            std::stop_token stop = {});
+            std::stop_token stop = {},
+            bool defer_root_transform = false);
+
+        // Phase 2 fix-up: when an upper pyramid wraps macro roots, the macro-root files were written
+        // in Phase 1 before the pyramid plan existed, so their MatrixTransform still assumes a
+        // world-space parent. This rewrites those deferred root files with the transform relative to
+        // their pyramid parent. `parent_origin_by_macro_id` maps macro-root id -> parent origin.
+        [[nodiscard]] std::expected<void, std::string> finalize_deferred_macro_roots(
+            const std::unordered_map<std::string, glm::dvec3>& parent_origin_by_macro_id);
 
         [[nodiscard]] std::expected<void, std::string> write_upper_pyramid_node(
             const HlodNode& node,
+            const glm::dvec3& parent_origin,
             std::span<const std::string> child_data_rel_paths,
             const PageStore& page_store,
             std::size_t node_page_offset = 0u,
@@ -109,6 +118,14 @@ namespace geosun::splat::mesh {
         std::filesystem::path pending_data_;
         OsgbWriteOptions options_;
         bool active_ = false;
+
+        struct DeferredRootFile {
+            std::string macro_id;
+            std::filesystem::path raw_path;
+            std::filesystem::path final_path;
+            glm::dvec3 origin{0.0};
+        };
+        std::vector<DeferredRootFile> deferred_roots_;
     };
 
 } // namespace geosun::splat::mesh

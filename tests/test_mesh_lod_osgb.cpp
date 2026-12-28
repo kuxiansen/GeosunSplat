@@ -1514,9 +1514,17 @@ TEST(OsgbWriterTest, BinaryV91RoundTripAndZeroDuplicateJpeg) {
     EXPECT_TRUE(leaf.paged_lods.empty()) << "Leaf node must omit degenerate PagedLOD wrapper";
     EXPECT_EQ(leaf.geode_count, 1u);
     ASSERT_EQ(leaf.matrices.size(), 1u);
-    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][0], kOrigin.x - 12.5);
-    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][1], kOrigin.y);
-    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][2], kOrigin.z);
+    // OSG accumulates MatrixTransform matrices down the graph, so each node file stores its
+    // translation relative to its parent node's `local_origin` (macro-root parent origin == 0).
+    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][0], -12.5);
+    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][1], 0.0);
+    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][2], 0.0);
+    // Composing root + leaf recovers the absolute world origin of the leaf.
+    const glm::dvec3 leaf_world_origin =
+        glm::dvec3(root.matrices[0][3]) + glm::dvec3(leaf.matrices[0][3]);
+    EXPECT_DOUBLE_EQ(leaf_world_origin.x, kOrigin.x - 12.5);
+    EXPECT_DOUBLE_EQ(leaf_world_origin.y, kOrigin.y);
+    EXPECT_DOUBLE_EQ(leaf_world_origin.z, kOrigin.z);
     ASSERT_EQ(leaf.images.size(), 1u);
 }
 
