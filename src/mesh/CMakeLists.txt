@@ -81,6 +81,7 @@ target_link_libraries(gsplat_mesh
         gsplat_training
         gsplat_io
         gsplat_delaunay
+        gsplat_xatlas
         meshoptimizer::meshoptimizer
         ZLIB::ZLIB
         $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>

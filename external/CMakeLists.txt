@@ -25,4 +25,18 @@ if(GSPLAT_ENABLE_MESH)
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
         target_compile_options(gsplat_delaunay PRIVATE -w -frounding-math -ffp-contract=off)
     endif()
+
+    # xatlas - mesh charting + atlas packing (MIT). Vendored single translation unit.
+    add_library(gsplat_xatlas STATIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/xatlas/xatlas.cpp
+    )
+    target_include_directories(gsplat_xatlas SYSTEM PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_compile_features(gsplat_xatlas PUBLIC cxx_std_17)
+    if(MSVC)
+        target_compile_options(gsplat_xatlas PRIVATE /W0)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        target_compile_options(gsplat_xatlas PRIVATE -w)
+    endif()
 endif()

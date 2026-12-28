@@ -28,10 +28,10 @@ namespace geosun::splat::mesh {
         int padding = 8;
     };
 
-    // Unwraps a single mesh using fast normal-clustered planar projection with exact 2D overlap
-    // elimination, minimum-area oriented bounding boxes, and multi-page Skyline-BL packing.
-    // Faces with out-of-range/repeated indices, non-finite coordinates, or near-zero area are dropped
-    // prior to charting and counted in `dropped_degenerate_faces`.
+    // Unwraps a single mesh with xatlas chart segmentation (normal-deviation bounded chart growth,
+    // LSCM parameterization) and texel-budget multi-page atlas packing, then shrinks every page to a
+    // tight power of two. Faces with out-of-range/repeated indices, non-finite coordinates, or
+    // near-zero area are dropped prior to charting and counted in `dropped_degenerate_faces`.
     // Vertex normals and colors are preserved across chart seam splits.
     [[nodiscard]] std::expected<UnwrapResult, std::string> unwrap_mesh_uvs(
         const TriangleMesh& input,

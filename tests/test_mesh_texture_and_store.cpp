@@ -1320,9 +1320,9 @@ namespace {
         EXPECT_FALSE(cancelled.has_value());
     }
 
-    TEST(UvUnwrapTest, PlanarClusterGuaranteesZeroOverlapPositiveWindingAndPageShrink) {
+    TEST(UvUnwrapTest, AtlasPackingGuaranteesZeroOverlapNonDegenerateUvsAndPageShrink) {
         // Build a closed curved torus + a double-layered overhang spiral ribbon facing +Z so both
-        // curved normal clustering and 2D self-overlap rejection are strictly exercised.
+        // curved chart segmentation and 2D self-overlap elimination are strictly exercised.
         mesh::TriangleMesh combined;
         constexpr int kMajor = 24;
         constexpr int kMinor = 16;
@@ -1387,7 +1387,9 @@ namespace {
         // Small surface area (~15 m^2 at 0.02 m/px -> ~38k texels) should shrink well below 2048 px.
         EXPECT_LE(res->page_sizes.front(), 1024);
 
-        // Verify positive 2D UV winding, strict border padding, and ZERO pixel overlap across all pages.
+        // Verify strict border padding and ZERO pixel overlap across all pages. The UV winding is
+        // inherited from the parameterization (xatlas keeps the mesh's own face orientation, mirroring
+        // a chart rather than flipping single faces), so only degeneracy is asserted here.
         std::vector<std::vector<int32_t>> page_owner;
         page_owner.reserve(res->page_sizes.size());
         for (const int sz : res->page_sizes) {
@@ -1407,9 +1409,9 @@ namespace {
             const glm::dvec2 uv1 = glm::dvec2(um.uvs[f.y]) * static_cast<double>(side);
             const glm::dvec2 uv2 = glm::dvec2(um.uvs[f.z]) * static_cast<double>(side);
 
-            // Strict positive 2D orientation (no flipped or zero-area UV triangles).
+            // Non-degenerate UV triangle (no zero-area collapse).
             const double area2 = (uv1.x - uv0.x) * (uv2.y - uv0.y) - (uv2.x - uv0.x) * (uv1.y - uv0.y);
-            EXPECT_GT(area2, 1e-6) << "face " << fi;
+            EXPECT_GT(std::abs(area2), 1e-6) << "face " << fi;
 
             // Strict border margin >= padding on all 4 page edges.
             for (const glm::dvec2& pt : {uv0, uv1, uv2}) {
