@@ -194,6 +194,10 @@ namespace geosun::splat::app {
 #ifndef GSPLAT_DELIVERY_MODE
                 "  --voxel-size <m>               Surface extraction voxel size (0 = auto)\n"
                 "  --texel-size <m>               Target texture texel size (0 = auto)\n"
+                "  --texel-budget <ratio>         Atlas pixel budget for adaptive texel density (default 1.25)\n"
+                "  --no-adaptive-texel            Disable GSD-driven per-face texel density\n"
+                "  --texel-relax                  Allow sparse low-GSD areas to coarsen (frees atlas budget)\n"
+                "  --no-texel-gradient            Rank texel refinement by GSD only (skip photo edge density)\n"
                 "  --texture-size <px>            Atlas page resolution (power of 2 in [256, 8192])\n"
                 "  --texture-max-width <px>       Max image width for texture baking (0 = native)\n"
                 "  --extract-max-width <px>       Max image width for BAND extraction (0 = native)\n"
@@ -227,6 +231,10 @@ namespace geosun::splat::app {
 #ifndef GSPLAT_DELIVERY_MODE
             std::optional<float> opt_voxel_size;
             std::optional<float> opt_texel_size;
+            std::optional<float> opt_texel_budget;
+            bool adaptive_texel_density = true;
+            bool texel_allow_coarsen = false;
+            bool texel_photo_gradient = true;
             std::optional<int> opt_texture_size;
             std::optional<int> opt_texture_max_width;
             std::optional<int> opt_extract_max_width;
@@ -390,6 +398,37 @@ namespace geosun::splat::app {
                     opt_texel_size = *parsed;
                     continue;
                 }
+                if (flag == "--texel-budget") {
+                    const auto val = consume_value();
+                    if (!val)
+                        return std::unexpected(val.error());
+                    const auto parsed = mesh_parse_nonnegative_float(flag, *val);
+                    if (!parsed)
+                        return std::unexpected(parsed.error());
+                    opt_texel_budget = *parsed;
+                    continue;
+                }
+                if (flag == "--no-adaptive-texel") {
+                    if (inline_value.has_value()) {
+                        return std::unexpected(std::format("Unexpected value for {}", flag));
+                    }
+                    adaptive_texel_density = false;
+                    continue;
+                }
+                if (flag == "--no-texel-gradient") {
+                    if (inline_value.has_value()) {
+                        return std::unexpected(std::format("Unexpected value for {}", flag));
+                    }
+                    texel_photo_gradient = false;
+                    continue;
+                }
+                if (flag == "--texel-relax") {
+                    if (inline_value.has_value()) {
+                        return std::unexpected(std::format("Unexpected value for {}", flag));
+                    }
+                    texel_allow_coarsen = true;
+                    continue;
+                }
                 if (flag == "--texture-size") {
                     const auto val = consume_value();
                     if (!val)
@@ -519,6 +558,12 @@ namespace geosun::splat::app {
             }
             if (opt_texel_size.has_value()) {
                 settings.texel_size = *opt_texel_size;
+            }
+            settings.adaptive_texel_density = adaptive_texel_density;
+            settings.texel_allow_coarsen = texel_allow_coarsen;
+            settings.texel_photo_gradient = texel_photo_gradient;
+            if (opt_texel_budget.has_value()) {
+                settings.texel_density_budget_ratio = *opt_texel_budget;
             }
             if (opt_texture_size.has_value()) {
                 settings.texture_size = *opt_texture_size;

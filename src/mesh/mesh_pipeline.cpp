@@ -22,6 +22,7 @@
 #include "mesh/lod/quadtree_hlod.hpp"
 #include "mesh/reader/ply_mesh_reader.hpp"
 #include "mesh/texture/page_store.hpp"
+#include "mesh/texture/texel_density.hpp"
 #include "mesh/texture/texture_bake.hpp"
 #include "mesh/texture/uv_unwrap.hpp"
 
@@ -37,6 +38,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -1500,6 +1502,108 @@ namespace geosun::splat::mesh {
 
         std::vector<UnwrapBatchItem> unwrap_items;
         unwrap_items.reserve(tree.nodes.size());
+        std::vector<std::vector<float>> node_face_texels(tree.nodes.size());
+
+        // Adaptive per-face texel density: each node's GSD decides how much texture resolution
+        // its surfaces can actually use, so fine-capture areas stop being blurred by the flat
+        // node texel while sparse areas release atlas budget instead of wasting it.
+        std::shared_ptr<TexelDensityContext> density_ctx;
+        if (settings.adaptive_texel_density) {
+            const int gradient_preview_width =
+                settings.texel_photo_gradient ? 384 : 0;
+            auto ctx_res = build_texel_density_context(
+                scene.cameras,
+                gradient_preview_width,
+                settings.texel_photo_gradient,
+                stop);
+            if (!ctx_res) {
+                LOG_WARN("Mesh: adaptive texel density disabled ({}); using flat texel {:.4f} m",
+                         ctx_res.error(), effective_texel_size);
+            } else {
+                density_ctx = std::make_shared<TexelDensityContext>(std::move(*ctx_res));
+            }
+        }
+
+        const auto t_density = std::chrono::steady_clock::now();
+        if (density_ctx) {
+            // Optional diagnostic record of every per-node texel-density decision, enabled with
+            // GSPLAT_TEXEL_DENSITY_CSV=<path> so density regressions can be inspected spatially.
+            std::unique_ptr<std::ofstream> density_csv;
+            if (const auto csv_path = core::environment::value("GSPLAT_TEXEL_DENSITY_CSV");
+                csv_path.has_value() && !csv_path->empty()) {
+                density_csv = std::make_unique<std::ofstream>(
+                    core::utf8_to_path(*csv_path), std::ios::out | std::ios::trunc);
+                if (*density_csv) {
+                    *density_csv << "node_id,level,height,cx,cy,cz,radius,faces,base_texel,"
+                                    "median_gsd,refined_area,relaxed_area,area_m2,pixel_ratio,cams\n";
+                } else {
+                    density_csv.reset();
+                }
+            }
+            std::size_t refined_nodes = 0u;
+            double refined_area_sum = 0.0;
+            double budget_ratio_sum = 0.0;
+            std::size_t budget_samples = 0u;
+            for (std::size_t ni = 0; ni < tree.nodes.size(); ++ni) {
+                if (stop.stop_requested()) {
+                    return std::unexpected("Mesh pipeline cancelled");
+                }
+                HlodNode& node = tree.nodes[ni];
+                if (node.mesh.faces.empty()) {
+                    continue;
+                }
+                const int h = std::clamp(subtree_height[ni], 0, 5);
+                TexelDensityOptions opt;
+                opt.base_texel_size = std::ldexp(effective_texel_size, h);
+                opt.budget_ratio = settings.texel_density_budget_ratio;
+                opt.allow_coarsen = settings.texel_allow_coarsen;
+                opt.use_photo_gradient = settings.texel_photo_gradient;
+                opt.preview_max_width = 384;
+                auto density_res = compute_face_texel_density(
+                    node.mesh,
+                    *density_ctx,
+                    node.sphere_center,
+                    node.sphere_radius,
+                    opt,
+                    stop);
+                if (!density_res) {
+                    LOG_WARN("Mesh: texel density failed for HLOD node '{}': {}", node.id, density_res.error());
+                    continue;
+                }
+                if (density_res->stats.refined_area_fraction > 0.0f) {
+                    ++refined_nodes;
+                    refined_area_sum += density_res->stats.refined_area_fraction;
+                }
+                budget_ratio_sum += density_res->stats.pixel_budget_ratio;
+                ++budget_samples;
+                if (density_csv && *density_csv) {
+                    *density_csv << std::format(
+                        "{},{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{:.6f},{:.6f},{:.5f},{:.5f},{:.4f},{:.4f},{}\n",
+                        node.id, node.level, h,
+                        node.sphere_center.x, node.sphere_center.y, node.sphere_center.z,
+                        node.sphere_radius,
+                        node.mesh.faces.size(),
+                        opt.base_texel_size,
+                        density_res->stats.median_gsd,
+                        density_res->stats.refined_area_fraction,
+                        density_res->stats.relaxed_area_fraction,
+                        density_res->stats.surface_area,
+                        density_res->stats.pixel_budget_ratio,
+                        density_res->stats.candidate_cameras);
+                }
+                node_face_texels[ni] = std::move(density_res->texel);
+            }
+            const double density_s = elapsed_s(t_density);
+            const double avg_refined =
+                (refined_nodes > 0u) ? (refined_area_sum / static_cast<double>(refined_nodes)) : 0.0;
+            const double avg_budget =
+                (budget_samples > 0u) ? (budget_ratio_sum / static_cast<double>(budget_samples)) : 1.0;
+            LOG_INFO("Mesh: adaptive texel density over {} HLOD nodes in {:.2f}s "
+                     "({} nodes refined, {:.1f}% refined area, atlas pixels x{:.3f})",
+                     tree.nodes.size(), density_s, refined_nodes,
+                     100.0 * avg_refined, avg_budget);
+        }
+
         for (std::size_t ni = 0; ni < tree.nodes.size(); ++ni) {
             const int h = std::clamp(subtree_height[ni], 0, 5);
             const float node_texel = std::ldexp(effective_texel_size, h);
@@ -1508,6 +1612,7 @@ namespace geosun::splat::mesh {
                 node_texel,
                 settings.texture_size,
                 settings.uv_padding,
+                node_face_texels[ni].empty() ? nullptr : &node_face_texels[ni],
             });
         }
 

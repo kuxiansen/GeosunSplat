@@ -79,6 +79,10 @@ namespace geosun::splat::mesh {
         if (!std::isfinite(texel_size) || texel_size < 0.0f) {
             return std::unexpected("texel_size must be finite and >= 0");
         }
+        if (!std::isfinite(texel_density_budget_ratio) || texel_density_budget_ratio < 1.0f ||
+            texel_density_budget_ratio > 4.0f) {
+            return std::unexpected("texel_density_budget_ratio must be finite and in [1, 4]");
+        }
         if (extract_max_width < 0) {
             return std::unexpected("extract_max_width must be >= 0");
         }

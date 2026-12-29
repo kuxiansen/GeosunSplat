@@ -77,7 +77,17 @@ namespace geosun::splat::mesh {
 
         // UV unwrap and occlusion-safe linear-light ratio-anchored baking.
         float texel_size = 0.0f; // 0 = auto-derive
-        int texture_size = 2048; // power of 2 in [256, 8192]
+        // Adaptive per-face texel density on top of `texel_size`: every HLOD node derives its
+        // texel from the measured GSD of each surface patch (fine where the best photo resolves
+        // more than the base texel, coarser where it resolves less) under a global atlas pixel
+        // budget. Never uses scene-constant meter thresholds.
+        bool adaptive_texel_density = true;
+        // Opt-in coarsening of sparse patches. Off by default so enabling adaptive density can
+        // only ever add resolution; on, low-GSD areas release atlas budget for the detail areas.
+        bool texel_allow_coarsen = false;
+        float texel_density_budget_ratio = 1.25f; // allowed atlas pixel area multiplier (>= 1)
+        bool texel_photo_gradient = true;         // rank refinement candidates by photo edge density
+        int texture_size = 2048;                  // power of 2 in [256, 8192]
         int uv_padding = 8;
         int jpeg_quality = 95;
         bool sharpen_textures = true;

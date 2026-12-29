@@ -586,7 +586,8 @@ namespace geosun::splat::mesh {
         const float texel_size,
         const int max_page_size,
         const int padding,
-        std::stop_token stop) {
+        std::stop_token stop,
+        const std::span<const float> face_texel) {
         if (stop.stop_requested()) {
             return std::unexpected("UV unwrap cancelled");
         }
@@ -611,6 +612,11 @@ namespace geosun::splat::mesh {
         if (texel_size > 0.0f && !std::isfinite(requested_tpu)) {
             return std::unexpected(std::format(
                 "Invalid texel_size {}: 1.0 / texel_size is not finite", texel_size));
+        }
+        if (!face_texel.empty() && face_texel.size() != input.faces.size()) {
+            return std::unexpected(std::format(
+                "Per-face texel count ({}) does not match face count ({})",
+                face_texel.size(), input.faces.size()));
         }
 
         const bool has_normals = !input.normals.empty();
@@ -653,7 +659,12 @@ namespace geosun::splat::mesh {
         };
 
         double total_surface_area = 0.0;
-        for (const glm::uvec3& face : input.faces) {
+        std::vector<float> compact_face_texel;
+        if (!face_texel.empty()) {
+            compact_face_texel.reserve(input.faces.size());
+        }
+        for (std::size_t in_fi = 0; in_fi < input.faces.size(); ++in_fi) {
+            const glm::uvec3& face = input.faces[in_fi];
             if (face.x >= input_vert_count || face.y >= input_vert_count || face.z >= input_vert_count) {
                 ++result.dropped_degenerate_faces;
                 continue;
@@ -691,6 +702,9 @@ namespace geosun::splat::mesh {
             const double area = 0.5 * cross_len;
             face_areas.push_back(area);
             total_surface_area += area;
+            if (!face_texel.empty()) {
+                compact_face_texel.push_back(face_texel[in_fi]);
+            }
         }
 
         if (compact_faces.empty()) {
@@ -723,6 +737,53 @@ namespace geosun::splat::mesh {
         const std::size_t face_count = compact_faces.size();
         const std::size_t vert_count = compact_pos.size();
         const auto face_adj = build_manifold_face_adjacency(compact_faces, vert_count);
+
+        // Per-chart texel density: the area-weighted 20th percentile of the chart faces' own texel
+// sizes. Leaning fine (instead of the median) keeps a detail patch sharing a chart with large
+// flat faces at its own resolution, while the percentile still ignores single-face outliers.
+        constexpr double kChartTexelFineQuantile = 0.20;
+        std::vector<std::pair<float, double>> chart_texel_scratch;
+        const auto chart_texel_quantile =
+            [&](const std::vector<std::uint32_t>& faces_in, const double quantile) -> float {
+            if (compact_face_texel.empty() || faces_in.empty()) {
+                return 0.0f;
+            }
+            chart_texel_scratch.clear();
+            chart_texel_scratch.reserve(faces_in.size());
+            double area_sum = 0.0;
+            for (const std::uint32_t fi : faces_in) {
+                const float t = compact_face_texel[fi];
+                if (!(t > 0.0f) || !std::isfinite(t)) {
+                    continue;
+                }
+                chart_texel_scratch.emplace_back(t, face_areas[fi]);
+                area_sum += face_areas[fi];
+            }
+            if (chart_texel_scratch.empty() || !(area_sum > 0.0)) {
+                return 0.0f;
+            }
+            std::sort(
+                chart_texel_scratch.begin(),
+                chart_texel_scratch.end(),
+                [](const std::pair<float, double>& a, const std::pair<float, double>& b) noexcept {
+                    return a.first < b.first;
+                });
+            double acc = 0.0;
+            for (const auto& item : chart_texel_scratch) {
+                acc += item.second;
+                if (acc >= quantile * area_sum) {
+                    return item.first;
+                }
+            }
+            return chart_texel_scratch.back().first;
+        };
+        const auto resolve_chart_tpu = [&](const std::vector<std::uint32_t>& faces_in) -> double {
+            const float fine = chart_texel_quantile(faces_in, kChartTexelFineQuantile);
+            if (!(fine > 0.0f)) {
+                return tpu;
+            }
+            return 1.0 / static_cast<double>(std::max(fine, 1e-6f));
+        };
 
         // Seed large faces first so flat walls/floors establish clean reference planes.
         std::vector<std::uint32_t> seed_order(face_count);
@@ -794,6 +855,13 @@ namespace geosun::splat::mesh {
 
             update_seed_bbox(seed_f, min_u, max_u, min_v, max_v);
             face_chart[seed_f] = chart_id;
+            // Tracks the finest texel accepted so far so a detail patch never gets swallowed by
+            // an adjacent large flat chart that would bake it several times coarser.
+            float chart_fine_texel =
+                compact_face_texel.empty() ? 0.0f : compact_face_texel[seed_f];
+            if (!(chart_fine_texel > 0.0f)) {
+                chart_fine_texel = 0.0f;
+            }
             bfs_queue.clear();
             bfs_queue.push_back(seed_f);
 
@@ -816,6 +884,12 @@ namespace geosun::splat::mesh {
                         glm::dot(nb_n, cur_fn) < kCosEdgeMax) {
                         continue;
                     }
+                    if (chart_fine_texel > 0.0f) {
+                        const float nb_texel = compact_face_texel[nb];
+                        if (nb_texel > 1.8f * chart_fine_texel) {
+                            continue;
+                        }
+                    }
 
                     double n_min_u = min_u;
                     double n_max_u = max_u;
@@ -833,6 +907,12 @@ namespace geosun::splat::mesh {
                     max_v = n_max_v;
                     n_sum += nb_n * face_areas[nb];
                     face_chart[nb] = chart_id;
+                    if (chart_fine_texel > 0.0f) {
+                        const float nb_texel = compact_face_texel[nb];
+                        if (nb_texel > 0.0f && nb_texel < chart_fine_texel) {
+                            chart_fine_texel = nb_texel;
+                        }
+                    }
                     bfs_queue.push_back(nb);
                 }
             }
@@ -1180,9 +1260,10 @@ namespace geosun::splat::mesh {
             if (faces_in.empty()) {
                 return;
             }
+            const double chart_tpu = resolve_chart_tpu(faces_in);
             const ChartObb obb = compute_chart_obb(
-                faces_in, compact_faces, compact_pos, base_u, base_v, tpu, padding, obb_ws);
-            const PackDims dims = compute_pack_dims(obb, tpu, max_content, padding);
+                faces_in, compact_faces, compact_pos, base_u, base_v, chart_tpu, padding, obb_ws);
+            const PackDims dims = compute_pack_dims(obb, chart_tpu, max_content, padding);
             const double obb_w = std::max(0.0, obb.max_u - obb.min_u);
             const double obb_h = std::max(0.0, obb.max_v - obb.min_v);
 
@@ -1212,11 +1293,11 @@ namespace geosun::splat::mesh {
                     split_faces_along_axis(faces_in, split_axis, left_f, right_f);
                     if (!left_f.empty() && !right_f.empty()) {
                         const ChartObb l_obb = compute_chart_obb(
-                            left_f, compact_faces, compact_pos, obb.u_axis, obb.v_axis, tpu, padding, obb_ws);
+                            left_f, compact_faces, compact_pos, obb.u_axis, obb.v_axis, chart_tpu, padding, obb_ws);
                         const ChartObb r_obb = compute_chart_obb(
-                            right_f, compact_faces, compact_pos, obb.u_axis, obb.v_axis, tpu, padding, obb_ws);
-                        const PackDims l_dims = compute_pack_dims(l_obb, tpu, max_content, padding);
-                        const PackDims r_dims = compute_pack_dims(r_obb, tpu, max_content, padding);
+                            right_f, compact_faces, compact_pos, obb.u_axis, obb.v_axis, chart_tpu, padding, obb_ws);
+                        const PackDims l_dims = compute_pack_dims(l_obb, chart_tpu, max_content, padding);
+                        const PackDims r_dims = compute_pack_dims(r_obb, chart_tpu, max_content, padding);
                         const double split_area =
                             static_cast<double>(l_dims.pack_w) * static_cast<double>(l_dims.pack_h) +
                             static_cast<double>(r_dims.pack_w) * static_cast<double>(r_dims.pack_h);
@@ -1535,12 +1616,17 @@ namespace geosun::splat::mesh {
                             "UV unwrap batch item {} has null mesh pointer", i));
                     } else {
                         const auto t0 = std::chrono::steady_clock::now();
+                        const std::span<const float> per_face =
+                            (item.face_texel != nullptr)
+                                ? std::span<const float>(*item.face_texel)
+                                : std::span<const float>{};
                         results[i] = unwrap_mesh_uvs(
                             *item.mesh,
                             item.texel_size,
                             item.max_page_size,
                             item.padding,
-                            stop);
+                            stop,
+                            per_face);
                         node_secs[i] = std::chrono::duration<double>(
                                            std::chrono::steady_clock::now() - t0)
                                            .count();

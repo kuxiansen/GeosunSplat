@@ -48,6 +48,7 @@ add_library(gsplat_mesh STATIC
     lod/mesh_clipper.cpp
     lod/quadtree_hlod.cpp
     texture/page_store.cpp
+    texture/texel_density.cpp
     texture/texture_bake.cpp
     texture/uv_unwrap.cpp
     export/ply_writer.cpp

@@ -1320,6 +1320,53 @@ namespace {
         EXPECT_FALSE(cancelled.has_value());
     }
 
+    TEST(UvUnwrapTest, PerFaceTexelDensityDrivesPerChartResolution) {
+        // Two disjoint unit quads on +Z so each becomes its own chart.
+        mesh::TriangleMesh quads;
+        for (int q = 0; q < 2; ++q) {
+            const float ox = static_cast<float>(q) * 4.0f;
+            quads.vertices.emplace_back(ox, 0.0f, 0.0f);
+            quads.vertices.emplace_back(ox + 1.0f, 0.0f, 0.0f);
+            quads.vertices.emplace_back(ox + 1.0f, 1.0f, 0.0f);
+            quads.vertices.emplace_back(ox, 1.0f, 0.0f);
+            const uint32_t b = static_cast<uint32_t>(q) * 4u;
+            quads.faces.emplace_back(b, b + 1u, b + 2u);
+            quads.faces.emplace_back(b, b + 2u, b + 3u);
+        }
+
+        const auto uv_area = [](const mesh::UnwrapResult& r) {
+            double total = 0.0;
+            for (const auto& f : r.mesh.faces) {
+                const glm::dvec2 p0{r.mesh.uvs[f.x]};
+                const glm::dvec2 p1{r.mesh.uvs[f.y]};
+                const glm::dvec2 p2{r.mesh.uvs[f.z]};
+                total += 0.5 * std::abs((p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y));
+            }
+            return total;
+        };
+
+        constexpr float base = 0.05f;
+        const auto uniform = mesh::unwrap_mesh_uvs(quads, base, 256, 8);
+        ASSERT_TRUE(uniform.has_value()) << uniform.error();
+        const double uniform_area = uv_area(*uniform);
+        ASSERT_GT(uniform_area, 0.0);
+
+        // A uniform per-face array equal to the flat texel must reproduce the same layout.
+        const std::vector<float> flat(quads.faces.size(), base);
+        const auto flat_faces = mesh::unwrap_mesh_uvs(quads, base, 256, 8, {}, flat);
+        ASSERT_TRUE(flat_faces.has_value()) << flat_faces.error();
+        EXPECT_NEAR(uv_area(*flat_faces), uniform_area, uniform_area * 1e-3);
+
+        // 4x finer per-face texels must scale chart UV coverage by ~16x in area.
+        const std::vector<float> fine(quads.faces.size(), base * 0.25f);
+        const auto refined = mesh::unwrap_mesh_uvs(quads, base, 256, 8, {}, fine);
+        ASSERT_TRUE(refined.has_value()) << refined.error();
+        EXPECT_GT(uv_area(*refined), uniform_area * 10.0);
+
+        const std::vector<float> mismatched(quads.faces.size() - 1u, base);
+        EXPECT_FALSE(mesh::unwrap_mesh_uvs(quads, base, 256, 8, {}, mismatched).has_value());
+    }
+
     TEST(UvUnwrapTest, PlanarClusterGuaranteesZeroOverlapPositiveWindingAndPageShrink) {
         // Build a closed curved torus + a double-layered overhang spiral ribbon facing +Z so both
         // curved normal clustering and 2D self-overlap rejection are strictly exercised.
