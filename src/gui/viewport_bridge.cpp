@@ -146,7 +146,6 @@ namespace geosun::splat::gui {
     void ViewportBridge::syncRenderSettingsFromParams(
         const geosun::splat::core::param::TrainingParameters& params,
         RenderSettings& settings) const {
-        settings.use_gut = true;
         settings.show_skybox = (params.optimization.bg_mode == geosun::splat::core::param::BackgroundMode::Skybox);
         settings.enable_sb = (params.optimization.sb_lobes > 0);
         settings.apply_ppisp = params.optimization.ppisp_active();
@@ -191,7 +190,36 @@ namespace geosun::splat::gui {
         }
 
         if (const auto* splat = session.standaloneSplatPtr(); splat != nullptr && splat->size() > 0) {
-            frameSplatModel(*splat, nav);
+            if (session.hasStreamingRadPreview()) {
+                if (const auto ps = session.partitionSnapshot();
+                    ps.has_value() && ps->world_max.x > ps->world_min.x && ps->world_max.y > ps->world_min.y) {
+                    nav.frameBounds(glm::vec3(ps->world_min), glm::vec3(ps->world_max));
+                } else if (!cameras_.empty()) {
+                    nav.frameCameras(cameras_);
+                } else {
+                    frameSplatModel(*splat, nav);
+                }
+            } else {
+                frameSplatModel(*splat, nav);
+            }
+        } else if (session.isPartitionTrainingActive()) {
+            bool framed = false;
+            (void)session.withActivePartitionTrainer([&](const geosun::splat::training::Trainer& trainer) {
+                std::shared_lock<std::shared_mutex> render_lock(trainer.getRenderMutex());
+                std::shared_lock<std::shared_mutex> access_lock(trainer.getModelAccessMutex());
+                const auto& mdl = trainer.get_strategy().get_model();
+                if (mdl.size() > 0) {
+                    frameSplatModel(mdl, nav);
+                    framed = true;
+                }
+            });
+            if (!framed) {
+                if (const auto* pc = session.initialPointCloudPtr(); pc != nullptr && pc->size() > 0) {
+                    nav.framePointCloud(*pc);
+                } else {
+                    nav.frameCameras(cameras_);
+                }
+            }
         } else if (const auto* trainer = session.trainerPtr()) {
             std::shared_lock<std::shared_mutex> render_lock(trainer->getRenderMutex());
             std::shared_lock<std::shared_mutex> access_lock(trainer->getModelAccessMutex());
@@ -221,7 +249,12 @@ namespace geosun::splat::gui {
         const int width,
         const int height,
         const RenderSettings& settings,
-        std::string& error_out) const {
+        std::string& error_out,
+        const bool skip_if_rad_unchanged,
+        bool* const out_skipped) const {
+        if (out_skipped != nullptr) {
+            *out_skipped = false;
+        }
         const CameraEntry* locked_cam = nullptr;
         const int cam_idx = nav.lockedCameraIndex();
         if (cam_idx >= 0 && cam_idx < static_cast<int>(cameras_.size())) {
@@ -239,6 +272,24 @@ namespace geosun::splat::gui {
                 d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
         }
 
+        if (session.isPartitionTrainingActive()) {
+            bool rendered = false;
+            bool ok = false;
+            (void)session.withActivePartitionTrainer([&](geosun::splat::training::Trainer& trainer) {
+                rendered = true;
+                ok = renderer.renderTrainer(
+                    d3d_device, target, trainer, nav, locked_cam, width, height, settings, error_out);
+            });
+            if (rendered && ok) {
+                return true;
+            }
+            if (pc && pc->size() > 0) {
+                return renderer.renderPointCloud(
+                    d3d_device, target, *pc, nav, width, height, settings, error_out, locked_cam);
+            }
+            return ok;
+        }
+
         if (auto* trainer = session.trainerPtr()) {
             const bool ok = renderer.renderTrainer(
                 d3d_device, target, *trainer, nav, locked_cam, width, height, settings, error_out);
@@ -252,7 +303,17 @@ namespace geosun::splat::gui {
         if (auto* splat = session.standaloneSplatPtr()) {
             if (splat->size() > 0) {
                 return renderer.renderStandaloneSplat(
-                    d3d_device, target, *splat, nav, locked_cam, width, height, settings, error_out);
+                    d3d_device,
+                    target,
+                    *splat,
+                    nav,
+                    locked_cam,
+                    width,
+                    height,
+                    settings,
+                    error_out,
+                    skip_if_rad_unchanged,
+                    out_skipped);
             }
         }
 

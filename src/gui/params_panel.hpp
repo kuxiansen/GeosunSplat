@@ -48,10 +48,12 @@ namespace geosun::splat::gui {
         int countModifiedOnPage(
             LabParamPage page,
             const geosun::splat::core::param::TrainingParameters& params,
-            const geosun::splat::core::param::TrainingParameters& defaults) const;
+            const geosun::splat::core::param::TrainingParameters& defaults,
+            const app::RunOptions* run_options = nullptr) const;
         int countTotalModified(
             const geosun::splat::core::param::TrainingParameters& params,
-            const geosun::splat::core::param::TrainingParameters& defaults) const;
+            const geosun::splat::core::param::TrainingParameters& defaults,
+            const app::RunOptions* run_options = nullptr) const;
         bool isSearchOrDiffActive() const noexcept { return search_buf_[0] != '\0' || only_modified_; }
         void clearSearchAndDiff() noexcept {
             search_buf_[0] = '\0';
@@ -112,9 +114,7 @@ namespace geosun::splat::gui {
         bool editing_steps_scaler_ = false;
         float steps_scaler_draft_ = 1.0f;
         char eval_steps_buf_[256]{};
-        char save_steps_buf_[256]{};
         size_t last_eval_hash_ = 0;
-        size_t last_save_hash_ = 0;
         bool steps_synced_ = false;
         std::filesystem::path cached_out_dir_path_;
         bool cached_out_dir_exists_ = false;

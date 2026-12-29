@@ -626,51 +626,6 @@ namespace geosun::splat::app {
         return out;
     }
 
-    std::expected<void, std::string> RunArtifacts::append_metrics_csv(
-        const std::filesystem::path& output_dir,
-        const geosun::splat::training::EvalMetrics& metrics,
-        const bool include_aligned_columns) {
-        if (output_dir.empty()) {
-            return std::unexpected("Output directory is empty");
-        }
-        std::error_code ec;
-        fs::create_directories(output_dir, ec);
-        if (ec) {
-            return std::unexpected("Failed to create output directory: " +
-                                   geosun::splat::core::path_to_utf8(output_dir));
-        }
-        const auto csv_path = output_dir / kMetricsCsvFileName;
-        bool write_header = !fs::exists(csv_path, ec);
-        bool aligned = include_aligned_columns;
-        if (!write_header) {
-            std::ifstream ifs;
-            std::string header;
-            if (geosun::splat::core::open_file_for_read(csv_path, std::ios::in | std::ios::binary, ifs) &&
-                std::getline(ifs, header)) {
-                if (!header.empty() && header.back() == '\r') {
-                    header.pop_back();
-                }
-                aligned = (header == geosun::splat::training::EvalMetrics::to_csv_header(true));
-            }
-        }
-        std::ofstream ofs;
-        if (!geosun::splat::core::open_file_for_write(
-                csv_path, std::ios::out | std::ios::app | std::ios::binary, ofs)) {
-            return std::unexpected("Failed to open metrics.csv for append: " +
-                                   geosun::splat::core::path_to_utf8(csv_path));
-        }
-        if (write_header) {
-            ofs << geosun::splat::training::EvalMetrics::to_csv_header(aligned) << '\n';
-        }
-        ofs << metrics.to_csv_row(aligned) << '\n';
-        ofs.flush();
-        if (!ofs) {
-            return std::unexpected("Failed writing metrics.csv: " +
-                                   geosun::splat::core::path_to_utf8(csv_path));
-        }
-        return {};
-    }
-
     std::expected<std::filesystem::path, std::string> RunArtifacts::attach_run_log(
         const std::filesystem::path& output_dir,
         const bool truncate) {
@@ -691,7 +646,9 @@ namespace geosun::splat::app {
         logger.detach_file();
     }
 
-    OutputDirInspection RunArtifacts::inspect_output_dir(const std::filesystem::path& dir) {
+    OutputDirInspection RunArtifacts::inspect_output_dir(
+        const std::filesystem::path& dir,
+        const std::optional<geosun::splat::training::partition::PartitionFingerprints>& partition_fps) {
         OutputDirInspection out{};
         if (dir.empty()) {
             return out;
@@ -727,14 +684,19 @@ namespace geosun::splat::app {
             }
             const auto ext = to_lower_ascii(
                 geosun::splat::core::path_to_utf8(entry.path().extension()));
-            if (ext == ".ply" || ext == ".sog") {
+            if (ext == ".ply" || ext == ".sog" || ext == ".rad") {
                 out.has_models = true;
                 break;
             }
         }
 
+        out.partition_info =
+            geosun::splat::training::partition::inspect_partition_state_dir(dir, partition_fps);
+        out.has_partition_artifacts = out.partition_info.has_partition_state;
+
         out.has_any_artifacts = out.has_log || out.has_config || out.has_eval ||
-                                out.has_metrics_csv || out.has_checkpoint || out.has_models;
+                                out.has_metrics_csv || out.has_checkpoint || out.has_models ||
+                                out.has_partition_artifacts;
         return out;
     }
 
@@ -773,7 +735,8 @@ namespace geosun::splat::app {
     std::expected<void, std::string> RunArtifacts::clean_run_artifacts_for_overwrite(
         const std::filesystem::path& dir,
         const std::string_view stem,
-        const std::filesystem::path& preserve_checkpoint) {
+        const std::filesystem::path& preserve_checkpoint,
+        const bool cleanup_partition_artifacts) {
         if (dir.empty()) {
             return {};
         }
@@ -782,7 +745,7 @@ namespace geosun::splat::app {
             return {};
         }
         const std::string clean_stem = sanitize_output_stem(std::string(stem));
-        const std::vector<std::filesystem::path> fixed_files = {
+        std::vector<std::filesystem::path> fixed_files = {
             dir / kRunLogFileName,
             dir / kTrainDiagnosticsFileName,
             dir / kConfigFileName,
@@ -793,9 +756,15 @@ namespace geosun::splat::app {
             dir / (clean_stem + ".sog"),
             dir / (clean_stem + "_with_bg.ply"),
             dir / (clean_stem + "_with_bg.sog"),
+            dir / (clean_stem + "_with_background.ply"),
             dir / (clean_stem + "_fg.ply"),
             dir / (clean_stem + "_fg.sog"),
         };
+        if (cleanup_partition_artifacts) {
+            fixed_files.push_back(dir / "tiles_manifest.json");
+            fixed_files.push_back(dir / (clean_stem + ".rad"));
+            fixed_files.push_back(dir / (clean_stem + ".rad.meta"));
+        }
         for (const auto& p : fixed_files) {
             if (!preserve_checkpoint.empty() && same_path_normalized(p, preserve_checkpoint)) {
                 continue;
@@ -806,6 +775,19 @@ namespace geosun::splat::app {
                     return std::unexpected("Failed removing existing artifact '" +
                                            geosun::splat::core::path_to_utf8(p) +
                                            "': " + ec.message());
+                }
+            }
+        }
+        if (cleanup_partition_artifacts) {
+            for (const char* sub : {"partition_state", "shards"}) {
+                const auto sub_dir = dir / sub;
+                if (fs::exists(sub_dir, ec)) {
+                    fs::remove_all(sub_dir, ec);
+                    if (ec) {
+                        return std::unexpected("Failed removing existing partition directory '" +
+                                               geosun::splat::core::path_to_utf8(sub_dir) +
+                                               "': " + ec.message());
+                    }
                 }
             }
         }

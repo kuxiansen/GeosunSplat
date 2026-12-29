@@ -54,11 +54,17 @@ namespace {
         const size_t nearest = static_cast<size_t>(static_cast<int>(sy + 0.5f)) * sw + static_cast<int>(sx + 0.5f);
         float value[Channels] = {}, weight = 0.0f;
         if (prior_valid<Channels>(src, nearest, sp)) {
+            const float d_ref = (Channels == 1) ? src[nearest] : 0.0f;
             for (int j = 0; j < 2; ++j) {
                 for (int i = 0; i < 2; ++i) {
                     const size_t index = static_cast<size_t>(min(y0 + j, sh - 1)) * sw + min(x0 + i, sw - 1);
                     if (!prior_valid<Channels>(src, index, sp))
                         continue;
+                    if constexpr (Channels == 1) {
+                        const float d_nbr = src[index];
+                        if (fabsf(d_nbr - d_ref) > 0.05f * fminf(d_nbr, d_ref))
+                            continue;
+                    }
                     const float w = (i ? sx - x0 : 1.0f - (sx - x0)) * (j ? sy - y0 : 1.0f - (sy - y0));
                     weight += w;
                     for (int c = 0; c < Channels; ++c)
@@ -157,8 +163,9 @@ namespace {
             return std::nullopt;
         }
 
-        const long double support =
-            2.0L * static_cast<long double>(kernel_size) * input_size / output_size;
+        const long double filter_scale =
+            std::max(1.0L, static_cast<long double>(input_size) / static_cast<long double>(output_size));
+        const long double support = 2.0L * static_cast<long double>(kernel_size) * filter_scale;
         const long double stride_value = std::ceil(support) + 1.0L;
         if (!std::isfinite(stride_value) || stride_value > std::numeric_limits<uint32_t>::max()) {
             return std::nullopt;
@@ -227,8 +234,9 @@ namespace geosun::splat::core {
         __device__ __forceinline__ int2 lanczos_support(const int output_idx, const int input_size,
                                                         const int output_size, const int kernel_size) {
             const float scale = __fdiv_rn(static_cast<float>(input_size), static_cast<float>(output_size));
+            const float filter_scale = fmaxf(scale, 1.0f);
             const float center = __fmul_rn(__fadd_rn(static_cast<float>(output_idx), 0.5f), scale);
-            const float reach = __fmul_rn(static_cast<float>(kernel_size), scale);
+            const float reach = __fmul_rn(static_cast<float>(kernel_size), filter_scale);
             return {max(static_cast<int>(__fadd_rn(__fsub_rn(center, reach), 0.5f)), 0),
                     min(static_cast<int>(__fadd_rn(__fadd_rn(center, reach), 0.5f)), input_size)};
         }
@@ -244,13 +252,14 @@ namespace geosun::splat::core {
             const uint32_t thread_idx = block.thread_index().x;
             const uint32_t output_idx = block.group_index().x * BLOCK_X * BLOCK_Y + thread_idx;
             const float output_ax = (float)output_idx;
-            const float scale = 1.0f * input_size / output_size;
+            const float scale = __fdiv_rn(static_cast<float>(input_size), static_cast<float>(output_size));
+            const float filter_scale = fmaxf(scale, 1.0f);
             const bool inside = output_idx < output_size;
 
             if (!inside)
                 return;
 
-            const float center = (output_ax + 0.5f) * scale;
+            const float center = __fmul_rn(__fadd_rn(output_ax, 0.5f), scale);
             const int2 box = lanczos_support(output_idx, input_size, output_size, kernel_size);
             LFS_DEBUG_ASSERT_MSG(box.y > box.x && static_cast<uint32_t>(box.y - box.x) <= coefficient_stride,
                                  "Lanczos support must be non-empty and fit the coefficient stride");
@@ -258,7 +267,7 @@ namespace geosun::splat::core {
             const uint32_t offset = output_idx * coefficient_stride;
             float norm = 0.0f;
             for (int i = box.x; i < box.y; i++) {
-                float value = lanczos_kernel((i + 0.5f - center) / scale, kernel_size);
+                float value = lanczos_kernel((i + 0.5f - center) / filter_scale, kernel_size);
                 kernel_values[offset + i - box.x] = value;
                 norm += value;
             }
@@ -387,64 +396,6 @@ namespace geosun::splat::core {
             }
 
             output[pix.y * output_w + pix.x] = accumulator;
-        }
-
-        template <uint32_t CHANNELS>
-        __global__ void __launch_bounds__(BLOCK_X* BLOCK_Y)
-            LanczosResamplePlanarCUDA(
-                const int input_h, const int input_w,
-                const int output_h, const int output_w,
-                const int kernel_size,
-                const uint32_t coefficient_stride_x,
-                const uint32_t coefficient_stride_y,
-                const float* __restrict__ pre_coef_x,
-                const float* __restrict__ pre_coef_y,
-                const float* __restrict__ input, // [C, H, W] float32
-                float* __restrict__ output       // [C, H, W] float32
-            ) {
-            const auto block = cg::this_thread_block();
-            const uint32_t thread_idx_x = block.thread_index().x;
-            const uint32_t thread_idx_y = block.thread_index().y;
-            const uint2 pix = {
-                block.group_index().x * BLOCK_X + thread_idx_x,
-                block.group_index().y * BLOCK_Y + thread_idx_y};
-            const bool inside = (pix.x < output_w && pix.y < output_h);
-
-            if (!inside)
-                return;
-
-            const int2 support_x = lanczos_support(pix.x, input_w, output_w, kernel_size);
-            const int2 support_y = lanczos_support(pix.y, input_h, output_h, kernel_size);
-            const int2 LU = {support_x.x, support_y.x};
-            const int2 RD = {support_x.y, support_y.y};
-            LFS_DEBUG_ASSERT_MSG(RD.x > LU.x && RD.y > LU.y &&
-                                     static_cast<uint32_t>(RD.x - LU.x) <= coefficient_stride_x &&
-                                     static_cast<uint32_t>(RD.y - LU.y) <= coefficient_stride_y,
-                                 "Lanczos support must be non-empty and fit the coefficient stride");
-
-            const int input_plane = input_h * input_w;
-            const int output_plane = output_h * output_w;
-
-            float accumulator[CHANNELS] = {0.0f};
-
-            for (int y = LU.y; y < RD.y; y++) {
-                const float kernel_value_y = pre_coef_y[pix.y * coefficient_stride_y + y - LU.y];
-                for (int x = LU.x; x < RD.x; x++) {
-                    const uint32_t input_pix_id = input_w * y + x;
-                    const float kernel_value_x = pre_coef_x[pix.x * coefficient_stride_x + x - LU.x];
-                    LFS_DEBUG_ASSERT_MSG(isfinite(kernel_value_x) && isfinite(kernel_value_y),
-                                         "Lanczos read a coefficient the table did not write");
-                    const float kernel_value = kernel_value_y * kernel_value_x;
-
-                    for (int ch = 0; ch < CHANNELS; ch++) {
-                        accumulator[ch] += input[ch * input_plane + input_pix_id] * kernel_value;
-                    }
-                }
-            }
-
-            for (int ch = 0; ch < CHANNELS; ch++) {
-                output[ch * output_plane + pix.y * output_w + pix.x] = accumulator[ch];
-            }
         }
 
         template <typename T, bool ExactAlpha = false>
@@ -726,95 +677,6 @@ namespace geosun::splat::core {
         if (!cuda_stream) {
             LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Mask nearest resize completion");
         }
-        return output;
-    }
-
-    Tensor lanczos_resize_float_chw(
-        const Tensor& input,
-        int output_h,
-        int output_w,
-        int kernel_size,
-        cudaStream_t cuda_stream) {
-
-        if (!input.is_valid() || input.device() != Device::CUDA) {
-            LOG_ERROR("lanczos_resize_float_chw: Input must be a valid CUDA tensor");
-            return Tensor();
-        }
-        if (input.dtype() != DataType::Float32) {
-            LOG_ERROR("lanczos_resize_float_chw: Input must be Float32 dtype");
-            return Tensor();
-        }
-        if (input.ndim() != 3) {
-            LOG_ERROR("lanczos_resize_float_chw: Input must be 3D tensor [C, H, W]");
-            return Tensor();
-        }
-        if (output_h <= 0 || output_w <= 0 || kernel_size <= 0) {
-            LOG_ERROR("lanczos_resize_float_chw: Output dimensions and kernel size must be positive");
-            return {};
-        }
-        if (input.size(1) == 0 || input.size(2) == 0 ||
-            input.size(1) > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-            input.size(2) > static_cast<size_t>(std::numeric_limits<int>::max())) {
-            LOG_ERROR("lanczos_resize_float_chw: Input dimensions must be non-zero and fit in int");
-            return {};
-        }
-
-        const CUDAStreamGuard stream_guard(cuda_stream);
-        const Tensor src = input.is_contiguous() ? input : input.contiguous();
-        prepare_inputs_for_stream({&src}, cuda_stream);
-
-        const int channels = static_cast<int>(src.size(0));
-        const int input_h = static_cast<int>(src.size(1));
-        const int input_w = static_cast<int>(src.size(2));
-        if (channels != NUM_CHANNELS) {
-            LOG_ERROR("lanczos_resize_float_chw: Only 3-channel images supported, got %d", channels);
-            return Tensor();
-        }
-
-        auto output = Tensor::empty(
-            TensorShape({static_cast<size_t>(channels),
-                         static_cast<size_t>(output_h),
-                         static_cast<size_t>(output_w)}),
-            Device::CUDA, DataType::Float32);
-        if (output.stream() != cuda_stream) {
-            output.set_stream(cuda_stream);
-        }
-
-        LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(output.data_ptr(), 0, output.bytes(), cuda_stream),
-            "Lanczos CHW output bytes={}", output.bytes());
-
-        const auto layout_x = coefficient_layout(input_w, output_w, kernel_size);
-        const auto layout_y = coefficient_layout(input_h, output_h, kernel_size);
-        if (!layout_x || !layout_y) {
-            LOG_ERROR("lanczos_resize_float_chw: coefficient layout overflow");
-            return {};
-        }
-
-        auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
-        auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
-
-        const int threads = BLOCK_X * BLOCK_Y;
-        detail::PreComputeCoef<<<(output_w + threads - 1) / threads, threads, 0, cuda_stream>>>(
-            input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW x coefficient kernel launch");
-        detail::PreComputeCoef<<<(output_h + threads - 1) / threads, threads, 0, cuda_stream>>>(
-            input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW y coefficient kernel launch");
-
-        const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X, (output_h + BLOCK_Y - 1) / BLOCK_Y);
-        const dim3 block(BLOCK_X, BLOCK_Y, 1);
-
-        detail::LanczosResamplePlanarCUDA<NUM_CHANNELS><<<tile_grid, block, 0, cuda_stream>>>(
-            input_h, input_w, output_h, output_w, kernel_size,
-            layout_x->stride, layout_y->stride,
-            coef_x.ptr<float>(), coef_y.ptr<float>(),
-            src.ptr<float>(), output.ptr<float>());
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW resample kernel launch");
-        if (!cuda_stream) {
-            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos CHW resample completion");
-        }
-
         return output;
     }
 

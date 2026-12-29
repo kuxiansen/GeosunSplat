@@ -7,6 +7,7 @@
 #include "core/checkpoint_format.hpp"
 #include "core/parameters.hpp"
 #include "training/metrics/metrics.hpp"
+#include "training/partition/partition_orchestrator.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -70,11 +71,13 @@ namespace geosun::splat::app {
         bool has_metrics_csv = false;
         bool has_checkpoint = false;
         bool has_models = false;
+        bool has_partition_artifacts = false;
         bool has_any_artifacts = false;
         std::filesystem::path checkpoint_path;
         std::optional<CheckpointPeekInfo> checkpoint_info;
         std::vector<std::filesystem::path> checkpoint_candidates;
         std::string checkpoint_error;
+        geosun::splat::training::partition::PartitionStateInspection partition_info{};
     };
 
     // Shared persistence layer for GUI TrainingSession and headless runs,
@@ -124,12 +127,6 @@ namespace geosun::splat::app {
             int max_iter_inclusive = std::numeric_limits<int>::max(),
             std::string* warning_out = nullptr);
 
-        // metrics.csv append compatible with v1.2.4 MetricsReporter columns.
-        [[nodiscard]] static std::expected<void, std::string> append_metrics_csv(
-            const std::filesystem::path& output_dir,
-            const geosun::splat::training::EvalMetrics& metrics,
-            bool include_aligned_columns = false);
-
         // Hot-attach / detach <output_dir>/train.log on the global Logger.
         [[nodiscard]] static std::expected<std::filesystem::path, std::string> attach_run_log(
             const std::filesystem::path& output_dir,
@@ -137,12 +134,15 @@ namespace geosun::splat::app {
         static void detach_run_log();
 
         // Output directory helpers.
-        [[nodiscard]] static OutputDirInspection inspect_output_dir(const std::filesystem::path& dir);
+        [[nodiscard]] static OutputDirInspection inspect_output_dir(
+            const std::filesystem::path& dir,
+            const std::optional<geosun::splat::training::partition::PartitionFingerprints>& partition_fps = std::nullopt);
         [[nodiscard]] static std::filesystem::path make_timestamped_run_dir(const std::filesystem::path& base_dir);
         [[nodiscard]] static std::expected<void, std::string> clean_run_artifacts_for_overwrite(
             const std::filesystem::path& dir,
             std::string_view stem,
-            const std::filesystem::path& preserve_checkpoint = {});
+            const std::filesystem::path& preserve_checkpoint = {},
+            bool cleanup_partition_artifacts = false);
         [[nodiscard]] static EvalHistoryRecord make_history_record(
             const geosun::splat::training::EvalMetrics& metrics,
             std::string_view status = "");

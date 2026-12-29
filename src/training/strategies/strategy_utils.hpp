@@ -43,9 +43,6 @@ namespace geosun::splat::training {
         geosun::splat::core::SplatData* splat_;
     };
 
-    // Initialize Gaussians (move to GPU, pre-allocate capacity, etc.)
-    void initialize_gaussians(geosun::splat::core::SplatData& splat_data, int max_cap = 0);
-
     // Create optimizer for splat data
     std::unique_ptr<AdamOptimizer> create_optimizer(
         geosun::splat::core::SplatData& splat_data,
@@ -135,8 +132,6 @@ namespace geosun::splat::training {
     [[nodiscard]] size_t tensor_pool_reserved_high_bytes();
     // Same for the pool's peak use, which frame probes restart.
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
-    // Starts both peaks over from what the pool holds now, so the next run reports its own.
-    void restart_tensor_pool_high_marks();
 
     // Logs (once per 1% of model growth) that VRAM granted fewer new
     // Gaussians than the strategy requested.
@@ -182,13 +177,6 @@ namespace geosun::splat::training {
     [[nodiscard]] geosun::splat::core::Tensor roi_share_sampling_weights(
         const AdamOptimizer& optimizer,
         const geosun::splat::core::Tensor& weights);
-
-    // Returns the fused MCMC-style dead mask:
-    // opacity <= min_opacity OR ||rotation||^2 < 1e-8.
-    geosun::splat::core::Tensor compute_dead_mask_from_opacity_and_rotation(
-        const geosun::splat::core::Tensor& opacities,
-        const geosun::splat::core::Tensor& rotations,
-        float min_opacity);
 
     // Returns a mask for rows whose quaternion magnitude is near zero:
     // ||rotation||^2 < 1e-8.
@@ -328,15 +316,8 @@ namespace geosun::splat::training {
             params.screen_share_penalty * penalty_scale);
     }
 
-    /// Collect leftover per-primitive Adam scale pointers from the removed
-    /// legacy moment codec. Always returns 0 under joint-only Adam state.
-    int collect_adam_scale_ptrs(
-        AdamOptimizer& optimizer,
-        float* out_ptrs[12]);
-
     /// Zero fp32 Adam grad rows at indices (and ShN via swizzled zero when
-    /// layout_rest > 0). Scales/moments are left alone — pair with fused scale
-    /// zero. Required because strategy::step runs Adam after densify.
+    /// layout_rest > 0). Required because strategy::step runs Adam after densify.
     void zero_adam_grads_at_indices(
         AdamOptimizer& optimizer,
         const geosun::splat::core::Tensor& indices,

@@ -137,7 +137,19 @@ namespace geosun::splat::gui {
                 std::string live_s;
                 float live_w = 0.0f;
                 if (ctx.stats.state == app::SessionState::Training || ctx.stats.state == app::SessionState::Paused) {
-                    live_s = std::format("{} / {}", ctx.stats.iteration, std::max(1, ctx.stats.total_iterations));
+                    if (ctx.stats.is_partitioned) {
+                        const int pct = std::clamp(
+                            static_cast<int>(std::lround(ctx.stats.partition_overall_progress * 100.0f)), 0, 100);
+                        if (ctx.stats.partition_blocks_total > 0) {
+                            live_s = std::format("分块 {}/{} · {}%",
+                                                 ctx.stats.partition_blocks_done,
+                                                 ctx.stats.partition_blocks_total, pct);
+                        } else {
+                            live_s = std::format("分块 · {}%", pct);
+                        }
+                    } else {
+                        live_s = std::format("{} / {}", ctx.stats.iteration, std::max(1, ctx.stats.total_iterations));
+                    }
                     if (ctx.fonts.mono)
                         ImGui::PushFont(ctx.fonts.mono, theme::kFontSizeSmall);
                     else
@@ -179,8 +191,17 @@ namespace geosun::splat::gui {
                 ImGui::SameLine(target_cx);
                 ImGui::SetCursorPosY(bar_item_y);
                 const bool meshing_now = ctx.isMeshing();
-                const bool tab_enabled[2] = {true, !meshing_now};
-                const char* const tab_tips[2] = {nullptr, "正在生成 Mesh / OSGB，已临时禁用图像对比视图"};
+                std::string cmp_disabled_reason;
+                const bool cmp_session_ok = ctx.session.isImageCompareAllowed(&cmp_disabled_reason);
+                const bool cmp_allowed = !meshing_now && cmp_session_ok;
+                const char* cmp_tip = meshing_now
+                                          ? "正在生成 Mesh / OSGB，已临时禁用图像对比视图"
+                                          : (cmp_disabled_reason.empty() ? nullptr : cmp_disabled_reason.c_str());
+                if (!cmp_allowed && ctx.main_tab == 1) {
+                    ctx.main_tab = 0;
+                }
+                const bool tab_enabled[2] = {true, cmp_allowed};
+                const char* const tab_tips[2] = {nullptr, cmp_tip};
                 theme::segmentedToggle("##MainTab", kMainTabs, 2, &ctx.main_tab, 0.0f, tab_enabled, tab_tips);
                 recordTitlebarItem();
             }
@@ -335,14 +356,18 @@ namespace geosun::splat::gui {
                     ImGui::SetTooltip("%s", kRadExportBlockedTip);
                 }
 #ifdef GSPLAT_ENABLE_MESH
-                const bool can_mesh_entry = meshing || can_splat;
+                const bool has_manifest = !ctx.session.activeTilesManifestPath().empty();
+                const bool can_mesh_entry =
+                    meshing || can_splat ||
+                    (has_manifest && !ctx.export_status.active && !ctx.loading_status.active &&
+                     !trainer_busy && !ctx.session.is_evaluating());
                 if (ImGui::MenuItem(meshing ? "查看 Mesh / OSGB 进度…" : "生成 Mesh / OSGB…",
                                     ".osgb / .ply", false, can_mesh_entry)) {
                     open_mesh_modal(ctx);
                 }
-                if (is_streaming_rad && !meshing &&
+                if (is_streaming_rad && !has_manifest && !meshing &&
                     ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
-                    ImGui::SetTooltip("%s", kRadExportBlockedTip);
+                    ImGui::SetTooltip("%s（也可按 Ctrl+K 手动选择 tiles_manifest.json 生成网格）", kRadExportBlockedTip);
                 }
 #endif
                 if (ImGui::MenuItem("保存 Checkpoint", ".resume", false, can_ckpt)) {

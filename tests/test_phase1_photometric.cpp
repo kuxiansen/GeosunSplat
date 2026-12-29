@@ -20,6 +20,7 @@
 #include "training/kernels/mask_preprocess.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/kernels/normal_loss.hpp"
+#include "training/kernels/ssim.cuh"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/gsplat/GeometryFeatures.h"
 #include "training/rasterization/gsplat/Ops.h"
@@ -1339,54 +1340,44 @@ TEST(Phase1PhotometricTest, RejectsLegacyCheckpointWithFrozenRanges) {
 
     std::ostringstream out(std::ios::binary);
     model.serialize(out);
-    std::string v4_bytes = out.str();
-    ASSERT_GT(v4_bytes.size(), 8u);
-    ASSERT_EQ(static_cast<uint8_t>(v4_bytes.back()), 0u);
+    std::string v6_bytes = out.str();
+    ASSERT_GT(v6_bytes.size(), 8u);
 
-    // Non-frozen v4 round-trips cleanly.
+    // Current v6 round-trips cleanly via both deserialize and skip_serialized.
     {
-        std::istringstream in(v4_bytes, std::ios::binary);
+        std::istringstream in(v6_bytes, std::ios::binary);
         SplatData loaded;
         EXPECT_NO_THROW(loaded.deserialize(in));
         EXPECT_EQ(loaded.size(), 1);
     }
-
-    // Legacy v4 with has_frozen_ranges == 1 is rejected cleanly by both deserialize and skip_serialized.
-    v4_bytes.back() = static_cast<char>(1);
     {
-        std::istringstream in(v4_bytes, std::ios::binary);
-        SplatData loaded;
-        try {
-            loaded.deserialize(in);
-            FAIL() << "Expected deserialize to reject legacy v4 payload with has_frozen_ranges=1";
-        } catch (const std::runtime_error& e) {
-            EXPECT_NE(std::string(e.what()).find("frozen"), std::string::npos) << e.what();
-        }
-    }
-    {
-        std::istringstream in(v4_bytes, std::ios::binary);
-        try {
-            SplatData::skip_serialized(in);
-            FAIL() << "Expected skip_serialized to reject legacy v4 payload with has_frozen_ranges=1";
-        } catch (const std::runtime_error& e) {
-            EXPECT_NE(std::string(e.what()).find("frozen"), std::string::npos) << e.what();
-        }
+        std::istringstream in(v6_bytes, std::ios::binary);
+        EXPECT_NO_THROW(SplatData::skip_serialized(in));
+        EXPECT_EQ(static_cast<size_t>(in.tellg()), v6_bytes.size());
     }
 
-    // Legacy v5 with has_frozen_ranges == 1 is also rejected cleanly.
-    std::string v5_bytes = v4_bytes;
-    const uint32_t v5 = 5;
-    std::memcpy(v5_bytes.data() + sizeof(uint32_t), &v5, sizeof(v5));
-    const int32_t zero_lobes = 0;
-    v5_bytes.append(reinterpret_cast<const char*>(&zero_lobes), sizeof(zero_lobes));
-    {
-        std::istringstream in(v5_bytes, std::ios::binary);
-        SplatData loaded;
-        try {
-            loaded.deserialize(in);
-            FAIL() << "Expected deserialize to reject legacy v5 payload with has_frozen_ranges=1";
-        } catch (const std::runtime_error& e) {
-            EXPECT_NE(std::string(e.what()).find("frozen"), std::string::npos) << e.what();
+    // Retired legacy versions (v3, v4, v5) are rejected cleanly by both deserialize and skip_serialized.
+    for (const uint32_t legacy_ver : {3u, 4u, 5u}) {
+        std::string legacy_bytes = v6_bytes;
+        std::memcpy(legacy_bytes.data() + sizeof(uint32_t), &legacy_ver, sizeof(legacy_ver));
+        {
+            std::istringstream in(legacy_bytes, std::ios::binary);
+            SplatData loaded;
+            try {
+                loaded.deserialize(in);
+                FAIL() << "Expected deserialize to reject legacy v" << legacy_ver << " SplatData";
+            } catch (const std::runtime_error& e) {
+                EXPECT_NE(std::string(e.what()).find("Unsupported SplatData version"), std::string::npos) << e.what();
+            }
+        }
+        {
+            std::istringstream in(legacy_bytes, std::ios::binary);
+            try {
+                SplatData::skip_serialized(in);
+                FAIL() << "Expected skip_serialized to reject legacy v" << legacy_ver << " SplatData";
+            } catch (const std::runtime_error& e) {
+                EXPECT_NE(std::string(e.what()).find("Unsupported SplatData version"), std::string::npos) << e.what();
+            }
         }
     }
 }
@@ -2651,68 +2642,14 @@ TEST(Phase1PhotometricTest, MrnfTrailingStateV2RoundTrip) {
     EXPECT_EQ(in.peek(), std::char_traits<char>::eof());
 }
 
-TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlphaHoles) {
+TEST(Phase1PhotometricTest, DensifyErrorPreservesSolidAlphaHoles) {
     using namespace geosun::splat::core;
     using namespace geosun::splat::training::kernels;
 
-    // 1x6 image covering 6 regimes when explicit loss_saturation_threshold > 0:
-    //  0: normal unclipped pixel (gt=[0.50, 0.50, 0.50], pred=[0.20, 0.20, 0.20])      -> 1.0 * base_w
-    //  1: warm sunlit wall / neon (gt=[0.996, 0.941, 0.863], min < 0.98)              -> 1.0 * base_w
-    //  2: converging white lamp (gt=[0.996, 0.996, 0.996], pred=[0.25, 0.25, 0.25])   -> 1.0 * base_w
-    //  3: yellow-tinted render on white lamp (gt=0.996, pred=[1.00, 0.98, 0.45])      -> 1.0 * base_w
-    //  4: mutually all-channel clipped white (gt=0.996, pred=[0.99, 0.99, 0.99])      -> 0.0
-    //  5: masked-out pixel (base_w=0.0, gt=0.996)                                     -> 0.0
     constexpr int kH = 1;
     constexpr int kW = 6;
-    constexpr float kThresh = 0.98f;
 
-    const std::vector<float> pred_chw = {
-        0.20f, 0.99f, 0.25f, 1.00f, 0.99f, 0.20f,
-        0.20f, 0.99f, 0.25f, 0.98f, 0.99f, 0.20f,
-        0.20f, 0.99f, 0.25f, 0.45f, 0.99f, 0.20f,
-    };
-    const std::vector<uint8_t> gt_u8_chw = {
-        128, 254, 254, 254, 254, 254,
-        128, 240, 254, 254, 254, 254,
-        128, 220, 254, 254, 254, 254,
-    };
-    std::vector<float> gt_f32_chw(gt_u8_chw.size());
-    for (size_t i = 0; i < gt_u8_chw.size(); ++i) {
-        gt_f32_chw[i] = static_cast<float>(gt_u8_chw[i]) / 255.0f;
-    }
-    const std::vector<float> base_w = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.0f};
-
-    const Tensor d_pred = Tensor::from_vector(pred_chw, {3, kH, kW}, Device::CUDA);
-    Tensor d_gt_u8 = Tensor::empty({3, kH, kW}, Device::CUDA, DataType::UInt8);
-    ASSERT_EQ(cudaMemcpy(d_gt_u8.ptr<uint8_t>(), gt_u8_chw.data(), gt_u8_chw.size(), cudaMemcpyHostToDevice),
-              cudaSuccess);
-    const Tensor d_gt_f32 = Tensor::from_vector(gt_f32_chw, {3, kH, kW}, Device::CUDA);
-    const Tensor d_base = Tensor::from_vector(base_w, {kH, kW}, Device::CUDA);
-    Tensor out_u8 = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
-    Tensor out_f32 = Tensor::empty({kH, kW}, Device::CUDA, DataType::Float32);
-
-    launch_apply_saturation_mask_u8(
-        d_pred.ptr<float>(), d_gt_u8.ptr<uint8_t>(), d_base.ptr<float>(),
-        out_u8.ptr<float>(), kH, kW, kThresh, nullptr);
-    launch_apply_saturation_mask(
-        d_pred.ptr<float>(), d_gt_f32.ptr<float>(), d_base.ptr<float>(),
-        out_f32.ptr<float>(), kH, kW, kThresh, nullptr);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-    const auto hu8 = out_u8.cpu().to_vector();
-    const auto hf32 = out_f32.cpu().to_vector();
-    for (int i = 0; i < kW; ++i) {
-        EXPECT_NEAR(hu8[i], hf32[i], 1e-6f);
-    }
-    EXPECT_NEAR(hu8[0], 0.5f, 1e-6f);
-    EXPECT_NEAR(hu8[1], 0.5f, 1e-6f);
-    EXPECT_NEAR(hu8[2], 0.5f, 1e-6f);
-    EXPECT_NEAR(hu8[3], 0.5f, 1e-6f);
-    EXPECT_FLOAT_EQ(hu8[4], 0.0f);
-    EXPECT_FLOAT_EQ(hu8[5], 0.0f);
-
-    // Densification error map: photo_weight (= roi * sat_w) zeroes mutually clipped SSIM error
-    // without squaring roi_weight and without suppressing solid alpha-hole boost.
+    // Densification error map applies roi_weight without suppressing solid alpha-hole boost.
     const Tensor d_ssim = Tensor::from_vector({0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {1, kH, kW}, Device::CUDA);
     const std::vector<uint8_t> mask_u8 = {255, 255, 255, 255, 255, 0};
     Tensor d_mask = Tensor::empty({kH, kW}, Device::CUDA, DataType::UInt8);
@@ -2729,7 +2666,6 @@ TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlp
     ep.mask_segment_and_ignore = true;
     ep.alpha = d_alpha.ptr<float>();
     ep.solid_boost = 0.5f;
-    ep.photo_weight = out_u8.ptr<float>();
     ep.roi_weight = d_roi.ptr<float>();
     ep.error_out = d_err.ptr<float>();
     ep.H = kH;
@@ -2738,14 +2674,12 @@ TEST(Phase1PhotometricTest, ClippedHighlightMaskAndDensifyErrorPreservesSolidAlp
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     const auto err = d_err.cpu().to_vector();
-    // Pixel 0 (unclipped, alpha=1, no nearby hole): (1 - 0.2) * 0.5 = 0.40 (NOT 0.5*0.5!).
+    // Pixel 0 (alpha=1, no nearby hole): (1 - 0.2) * 0.5 = 0.40.
     EXPECT_NEAR(err[0], 0.40f, 1e-5f);
-    // Pixel 3 (yellow-tinted render, photo_w=0.5, neighbor pixel 4 has hole 0.8 -> 0.75*0.8*0.5=0.30):
-    //   0.5 * 0.8 + 0.5 * 0.30 = 0.55
+    // Pixel 3 (neighbor pixel 4 has hole 0.8 -> diffused 0.75*0.8*0.5=0.30): 0.5 * (0.8 + 0.30) = 0.55.
     EXPECT_NEAR(err[3], 0.55f, 1e-5f);
-    // Pixel 4 (mutually saturated photo_w=0, alpha=0.2 -> hole deficit=0.8):
-    //   roi * (0.0 + 0.5 * 0.8) = 0.20 (solid alpha hole still gets full boost!)
-    EXPECT_NEAR(err[4], 0.20f, 1e-5f);
+    // Pixel 4 (alpha=0.2 -> hole deficit=0.8): 0.5 * (0.8 + 0.5 * 0.8) = 0.60.
+    EXPECT_NEAR(err[4], 0.60f, 1e-5f);
     EXPECT_FLOAT_EQ(err[5], 0.0f);
 }
 
@@ -3879,88 +3813,6 @@ TEST(Phase1PhotometricTest, CameraLightFrameGateCheckpointV5RoundTrip) {
         EXPECT_FLOAT_EQ(gates_after[i], gates_before[i]);
     }
 
-    // Verify load_checkpoint_appearance skips v6 BilateralGrid (both mod_frames==0 and >0) and restores PPISP!
-    for (const int mod_n : {0, 4}) {
-        SplatData splats(
-            0,
-            Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::CUDA),
-            Tensor::from_vector({0.0f, 0.0f, 0.0f}, {1, 1, 3}, Device::CUDA),
-            Tensor::empty({1, 0, 3}, Device::CUDA),
-            Tensor::from_vector({-2.0f, -2.0f, -2.0f}, {1, 3}, Device::CUDA),
-            Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA),
-            Tensor::from_vector({0.0f}, {1, 1}, Device::CUDA),
-            1.0f);
-        MRNF strat(splats);
-        geosun::splat::core::param::TrainingParameters params;
-        params.optimization = geosun::splat::core::param::OptimizationParameters::mrnf_defaults();
-        strat.initialize(params.optimization);
-
-        BilateralGrid bg(2, 4, 4, 4, 100, cfg, BilateralGridParameterization::ExposureChroma);
-        if (mod_n > 0)
-            bg.enable_frame_modulation(mod_n);
-        PPISP ppisp(100);
-        ppisp.register_frame(0, 0);
-        ppisp.finalize();
-
-        std::stringstream ckpt(std::ios::in | std::ios::out | std::ios::binary);
-        const auto saved = serialize_checkpoint(ckpt, 10, strat, params, &bg, &ppisp);
-        ASSERT_TRUE(saved.has_value()) << format_for_developer(saved.error());
-
-        ckpt.seekg(0);
-        const auto loaded_app = load_checkpoint_appearance(ckpt, saved->bytes);
-        ASSERT_TRUE(loaded_app.has_value()) << format_for_developer(loaded_app.error());
-        ASSERT_NE(loaded_app->ppisp, nullptr);
-        EXPECT_TRUE(loaded_app->ppisp->isFinalized());
-        EXPECT_EQ(loaded_app->ppisp->num_frames(), 1);
-    }
-
-    // Verify legacy v3 checkpoint deserialize infers image_step_count from last_step (>0 -> 1, 0 -> 0)
-    // so resuming a pre-v4 checkpoint does not re-trigger visit-1 cold-start exposure init.
-    {
-        std::stringstream v3_ss(std::ios::in | std::ios::out | std::ios::binary);
-        auto write_v3 = [&](const auto& val) {
-            v3_ss.write(reinterpret_cast<const char*>(&val), sizeof(val));
-        };
-        const uint32_t magic = 0x4C464247u;
-        const uint32_t v3 = 3u;
-        write_v3(magic);
-        write_v3(v3);
-        write_v3(int32_t{2}); // num_images
-        write_v3(int32_t{4}); // grid_W
-        write_v3(int32_t{4}); // grid_H
-        write_v3(int32_t{4}); // grid_L
-        // Config schema v4 (72 bytes)
-        write_v3(uint32_t{4});
-        write_v3(uint32_t{72});
-        write_v3(double{cfg.lr});
-        write_v3(double{cfg.beta1});
-        write_v3(double{cfg.beta2});
-        write_v3(double{cfg.eps});
-        write_v3(int32_t{cfg.warmup_steps});
-        write_v3(double{cfg.warmup_start_factor});
-        write_v3(double{cfg.final_lr_factor});
-        write_v3(int32_t{1}); // ExposureChroma
-        write_v3(int32_t{0}); // reserved
-        write_v3(int32_t{cfg.per_image_adam ? 1 : 0});
-        write_v3(int32_t{cfg.charbonnier_tv ? 1 : 0});
-        write_v3(float{cfg.zero_prior_weight});
-        // Optimizer metadata
-        write_v3(int64_t{2});
-        write_v3(double{cfg.lr});
-        write_v3(double{cfg.lr});
-        write_v3(int32_t{100});
-        const Tensor zeros_grid = Tensor::zeros({2, 9, 4, 4, 4}, Device::CPU, DataType::Float32);
-        v3_ss << zeros_grid << zeros_grid << zeros_grid;
-        const std::array<int64_t, 2> legacy_last_step = {1, 0};
-        v3_ss.write(reinterpret_cast<const char*>(legacy_last_step.data()), sizeof(legacy_last_step));
-
-        v3_ss.seekg(0);
-        BilateralGrid v3_loaded(1, 1, 1, 1, 1);
-        v3_loaded.deserialize(v3_ss);
-        EXPECT_EQ(v3_loaded.image_step_count(0), 1);
-        EXPECT_EQ(v3_loaded.image_step_count(1), 0);
-    }
-
     // Verify fail-loudly API contracts on BilateralGrid: out-of-range modulation frame_idx & HWC + obs_weight.
     {
         BilateralGrid bg_mod(1, 4, 4, 4, 100, cfg, BilateralGridParameterization::ExposureChroma);
@@ -4469,5 +4321,107 @@ TEST(Phase1PhotometricTest, PpispSaturatedHighlightSteAllowsCourtyardLiftAndDark
         }
         const double mean_l1 = l1_sum / static_cast<double>(out_v.size());
         EXPECT_LT(mean_l1, 0.02) << "Bright white wall drifted or blew out (L1=" << mean_l1 << ")";
+    }
+}
+
+TEST(Phase1PhotometricTest, MaskedFusedSSIMBrightIsolatedPixelFiniteAndMatchesFD) {
+    using namespace geosun::splat::core;
+    using namespace geosun::splat::training::kernels;
+
+    constexpr int kH = 16;
+    constexpr int kW = 16;
+    std::vector<float> mask_h(static_cast<size_t>(kH * kW), 0.0f);
+    mask_h[8 * kW + 8] = 1.0f; // single isolated kept pixel -> inv_window ~= 15.26
+    const Tensor mask = Tensor::from_vector(mask_h, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+
+    // 1) Bright unclamped isolated pixel: previously overflowed FP16 dm_dmu1 (> 65504 -> Inf/NaN),
+    //    and high constant brightness (e.g. 250.7f / 1024.3f) suffered FP32 covariance cancellation
+    //    violating Cauchy-Schwarz and overflowing FP16 dm_dsigma1_sq to +/-Inf.
+    {
+        MaskedFusedL1SSIMWorkspace ws;
+        const std::array<std::pair<float, float>, 4> bright_pairs = {{
+            {8.0f, 1.5f},
+            {60.0f, 1.0f},
+            {250.7f, 250.7f},
+            {1024.3f, 1024.3f},
+        }};
+        for (const auto& [p_val, g_val] : bright_pairs) {
+            const Tensor pred = Tensor::full({1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, p_val, Device::CUDA);
+            const Tensor gt = Tensor::full({1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, g_val, Device::CUDA);
+            auto [loss, ctx] = masked_fused_l1_ssim_forward(pred, gt, mask, 0.2f, ws);
+            const Tensor grad = masked_fused_l1_ssim_backward(ctx, ws);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            const float loss_val = loss.cpu().item<float>();
+            EXPECT_TRUE(std::isfinite(loss_val)) << "Non-finite loss at p=" << p_val << " g=" << g_val;
+            if (p_val == g_val) {
+                EXPECT_NEAR(loss_val, 0.0f, 1.0e-3f) << "Identical bright isolated pixel loss drifted at v=" << p_val;
+            }
+            for (float g : grad.cpu().contiguous().to_vector()) {
+                ASSERT_TRUE(std::isfinite(g))
+                    << "Masked fused L1+SSIM backward produced non-finite gradient at p=" << p_val << " g=" << g_val;
+            }
+        }
+    }
+
+    // 2) Finite-difference parity on textured small masked patch (verifies 1/16 forward & *16 backward parity).
+    {
+        MaskedFusedL1SSIMWorkspace ws;
+        std::vector<float> mask2_h(static_cast<size_t>(kH * kW), 0.0f);
+        mask2_h[8 * kW + 8] = 1.0f;
+        mask2_h[8 * kW + 9] = 1.0f;
+        const Tensor mask2 = Tensor::from_vector(mask2_h, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+
+        std::vector<float> p_base(3u * kH * kW, 0.4f);
+        std::vector<float> g_base(3u * kH * kW, 0.3f);
+        p_base[8 * kW + 8] = 1.6f;
+        p_base[8 * kW + 9] = 0.5f;
+        g_base[8 * kW + 8] = 0.9f;
+        g_base[8 * kW + 9] = 0.2f;
+        const Tensor pred = Tensor::from_vector(p_base, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        const Tensor gt = Tensor::from_vector(g_base, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        auto [loss0, ctx0] = masked_fused_l1_ssim_forward(pred, gt, mask2, 0.2f, ws);
+        const Tensor grad = masked_fused_l1_ssim_backward(ctx0, ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto grad_v = grad.cpu().contiguous().to_vector();
+        const float analytic = grad_v[8 * kW + 8];
+        EXPECT_TRUE(std::isfinite(analytic));
+
+        constexpr float kEps = 1.0e-3f;
+        std::vector<float> p_plus = p_base;
+        std::vector<float> p_minus = p_base;
+        p_plus[8 * kW + 8] += kEps;
+        p_minus[8 * kW + 8] -= kEps;
+        auto [lp, ctxp] = masked_fused_l1_ssim_forward(
+            Tensor::from_vector(p_plus, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA),
+            gt, mask2, 0.2f, ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float lp_val = lp.cpu().item<float>();
+        auto [lm, ctxm] = masked_fused_l1_ssim_forward(
+            Tensor::from_vector(p_minus, {1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA),
+            gt, mask2, 0.2f, ws);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float lm_val = lm.cpu().item<float>();
+        const float fd = (lp_val - lm_val) / (2.0f * kEps);
+        EXPECT_NEAR(analytic, fd, 2.0e-3f) << "Masked fused SSIM gradient must match finite difference";
+    }
+
+    // 3) Constant bright field: FP32 out1 - mu1^2 cancellation must not make variance negative.
+    {
+        MaskedFusedL1SSIMWorkspace ws;
+        const Tensor all_ones = Tensor::ones({static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA);
+        for (const float bright : {64.1f, 250.7f, 1024.3f}) {
+            const Tensor pred = Tensor::full({1, 3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, bright, Device::CUDA);
+            auto [loss, ctx] = masked_fused_l1_ssim_forward(pred, pred, all_ones, 0.2f, ws);
+            const Tensor grad = masked_fused_l1_ssim_backward(ctx, ws);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float loss_val = loss.cpu().item<float>();
+            EXPECT_TRUE(std::isfinite(loss_val));
+            EXPECT_GE(loss_val, -1.0e-3f);
+            EXPECT_LE(loss_val, 1.0e-2f) << "Identical bright constant fields must have ~0 loss at v=" << bright;
+            for (float g : grad.cpu().contiguous().to_vector()) {
+                EXPECT_TRUE(std::isfinite(g));
+            }
+        }
     }
 }

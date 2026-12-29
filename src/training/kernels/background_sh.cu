@@ -261,32 +261,6 @@ namespace geosun::splat::training::kernels {
             }
         }
 
-        __global__ void __launch_bounds__(kThreads) background_sh_lower_hemisphere_solid_mask_kernel(
-            const BackgroundShCamera camera,
-            const BackgroundShMask mask,
-            const float up_x,
-            const float up_y,
-            const float up_z,
-            const float max_elevation_sin,
-            uint8_t* __restrict__ out_u8) {
-            __shared__ float shared_w2c[12];
-            for (int i = threadIdx.x; i < 12; i += blockDim.x)
-                shared_w2c[i] = camera.world_to_camera[i];
-            __syncthreads();
-
-            const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
-            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
-                float world_dir[3];
-                const bool kept = kept_share(mask, idx) > 0.5f;
-                const bool ray_valid = kept && pixel_unit_world_dir(camera, shared_w2c, idx, world_dir);
-                const float el = ray_valid
-                                     ? (world_dir[0] * up_x + world_dir[1] * up_y + world_dir[2] * up_z)
-                                     : 1.0f;
-                out_u8[idx] = (kept && ray_valid && el < max_elevation_sin) ? 1u : 0u;
-            }
-        }
-
         template <int Degree>
         __global__ void __launch_bounds__(kThreads) background_sh_backward_kernel(
             const float* __restrict__ coeffs,
@@ -489,14 +463,31 @@ namespace geosun::splat::training::kernels {
             const float* __restrict__ y_sphere,
             const int num_coeffs,
             const BackgroundShAdam adam,
-            const int* __restrict__ active_count) {
+            const int* __restrict__ active_count,
+            std::int64_t* __restrict__ device_step) {
             if (active_count != nullptr && *active_count == 0)
                 return;
             const int n = 3 * num_coeffs;
             const int i = static_cast<int>(threadIdx.x);
             __shared__ float s_param[3 * sky::kMaxCoeffs];
+            __shared__ float s_bc1_rcp;
+            __shared__ float s_bc2_sqrt_rcp;
             if (i < n)
                 s_param[i] = state[i];
+            if (i == 0) {
+                if (device_step != nullptr) {
+                    const std::int64_t t = *device_step + 1;
+                    *device_step = t;
+                    const double td = static_cast<double>(t);
+                    const double bc1 = 1.0 - pow(static_cast<double>(adam.beta1), td);
+                    const double bc2 = 1.0 - pow(static_cast<double>(adam.beta2), td);
+                    s_bc1_rcp = static_cast<float>(1.0 / fmax(bc1, 1.0e-12));
+                    s_bc2_sqrt_rcp = static_cast<float>(1.0 / sqrt(fmax(bc2, 1.0e-12)));
+                } else {
+                    s_bc1_rcp = adam.bias_correction1_rcp;
+                    s_bc2_sqrt_rcp = adam.bias_correction2_sqrt_rcp;
+                }
+            }
             __syncthreads();
             if (i >= n)
                 return;
@@ -551,8 +542,8 @@ namespace geosun::splat::training::kernels {
             exp_avg[i] = m;
             exp_avg_sq[i] = v;
             const float lr = k == 0 ? adam.lr_dc : adam.lr_rest;
-            state[i] = c_val - lr * (m * adam.bias_correction1_rcp) /
-                                   (sqrtf(v) * adam.bias_correction2_sqrt_rcp + adam.eps);
+            state[i] = c_val - lr * (m * s_bc1_rcp) /
+                                   (sqrtf(v) * s_bc2_sqrt_rcp + adam.eps);
             grad[i] = 0.0f;
         }
 
@@ -603,9 +594,26 @@ namespace geosun::splat::training::kernels {
             float* __restrict__ grad,
             const int elems,
             const BackgroundCubemapAdam adam,
-            const int* __restrict__ active_count) {
+            const int* __restrict__ active_count,
+            const std::int64_t* __restrict__ device_step) {
             if (active_count != nullptr && *active_count == 0)
                 return;
+            __shared__ float s_bc1_rcp;
+            __shared__ float s_bc2_sqrt_rcp;
+            if (threadIdx.x == 0) {
+                if (device_step != nullptr) {
+                    const std::int64_t t = *device_step;
+                    const double td = static_cast<double>(t > 0 ? t : 1);
+                    const double bc1 = 1.0 - pow(static_cast<double>(adam.beta1), td);
+                    const double bc2 = 1.0 - pow(static_cast<double>(adam.beta2), td);
+                    s_bc1_rcp = static_cast<float>(1.0 / fmax(bc1, 1.0e-12));
+                    s_bc2_sqrt_rcp = static_cast<float>(1.0 / sqrt(fmax(bc2, 1.0e-12)));
+                } else {
+                    s_bc1_rcp = adam.bias_correction1_rcp;
+                    s_bc2_sqrt_rcp = adam.bias_correction2_sqrt_rcp;
+                }
+            }
+            __syncthreads();
             const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= elems)
                 return;
@@ -617,8 +625,8 @@ namespace geosun::splat::training::kernels {
             const float v = adam.beta2 * exp_avg_sq[i] + (1.0f - adam.beta2) * g * g;
             exp_avg[i] = m;
             exp_avg_sq[i] = v;
-            const float updated = state[i] - adam.lr * (m * adam.bias_correction1_rcp) /
-                                                 (sqrtf(v) * adam.bias_correction2_sqrt_rcp + adam.eps);
+            const float updated = state[i] - adam.lr * (m * s_bc1_rcp) /
+                                                 (sqrtf(v) * s_bc2_sqrt_rcp + adam.eps);
             state[i] = fminf(fmaxf(updated, adam.min_val), adam.max_val);
             grad[i] = 0.0f;
         }
@@ -687,25 +695,6 @@ namespace geosun::splat::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.forward");
     }
 
-    void launch_background_sh_lower_hemisphere_solid_mask(
-        const BackgroundShCamera& camera,
-        const BackgroundShMask& mask,
-        const float up_x,
-        const float up_y,
-        const float up_z,
-        const float max_elevation_sin,
-        uint8_t* out_u8,
-        cudaStream_t stream) {
-        LFS_ASSERT_MSG(camera.world_to_camera != nullptr, "sky world-to-camera pointer must not be null");
-        LFS_ASSERT_MSG(camera.width > 0 && camera.height > 0, "sky render dimensions must be positive");
-        LFS_ASSERT_MSG(out_u8 != nullptr, "lower hemisphere solid mask output must not be null");
-        stream = resolve_stream(stream);
-        const int blocks = blocks_for(camera, kMaxForwardBlocks);
-        background_sh_lower_hemisphere_solid_mask_kernel<<<blocks, kThreads, 0, stream>>>(
-            camera, mask, up_x, up_y, up_z, max_elevation_sin, out_u8);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.lower_hemisphere_solid_mask");
-    }
-
     void launch_background_sh_backward(
         const float* coeffs,
         const int degree,
@@ -769,12 +758,13 @@ namespace geosun::splat::training::kernels {
         const int num_coeffs,
         const BackgroundShAdam& adam,
         cudaStream_t stream,
-        const int* active_count) {
+        const int* active_count,
+        std::int64_t* device_step) {
         LFS_ASSERT_MSG(state != nullptr && grad != nullptr, "sky Adam state and gradient must not be null");
         LFS_ASSERT_MSG(num_coeffs > 0 && num_coeffs <= sky::kMaxCoeffs, "sky coefficient count must be within 1..16");
         stream = resolve_stream(stream);
         background_sh_adam_kernel<<<1, 64, 0, stream>>>(
-            state, grad, c_init, y_sphere, num_coeffs, adam, active_count);
+            state, grad, c_init, y_sphere, num_coeffs, adam, active_count, device_step);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.adam");
     }
 
@@ -784,7 +774,8 @@ namespace geosun::splat::training::kernels {
         const int res,
         const BackgroundCubemapAdam& adam,
         cudaStream_t stream,
-        const int* active_count) {
+        const int* active_count,
+        const std::int64_t* device_step) {
         LFS_ASSERT_MSG(state != nullptr && grad != nullptr, "sky cubemap Adam state and gradient must not be null");
         LFS_ASSERT_MSG(res > 0 && res <= 256, "sky cubemap resolution must be within 1..256");
         stream = resolve_stream(stream);
@@ -793,7 +784,7 @@ namespace geosun::splat::training::kernels {
         background_cubemap_add_reg_grad_kernel<<<blocks, kThreads, 0, stream>>>(
             state, grad, res, adam, active_count);
         background_cubemap_adam_step_kernel<<<blocks, kThreads, 0, stream>>>(
-            state, grad, elems, adam, active_count);
+            state, grad, elems, adam, active_count, device_step);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.cubemap_adam");
     }
 

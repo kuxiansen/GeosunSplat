@@ -6,6 +6,7 @@
 
 #include "core/camera.hpp"
 #include "core/point_cloud.hpp"
+#include "training/partition/partition_orchestrator.hpp"
 #include "training/training_cropbox_mask.hpp"
 
 #include <glm/glm.hpp>
@@ -15,6 +16,7 @@
 #include <array>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -103,7 +105,6 @@ namespace geosun::splat::gui {
         float& speed() noexcept { return move_speed_; }
         float speed() const noexcept { return move_speed_; }
         void setMoveSpeed(float s) noexcept { move_speed_ = std::clamp(s, 0.05f, 200.0f); }
-        glm::vec3 orbitTarget() const noexcept { return target_; }
         float orbitDistance() const noexcept { return orbit_dist_; }
 
         bool projectWorldPoint(const glm::vec3& world_pt, ImVec2 rect_min, ImVec2 rect_max, ImVec2& out_screen) const;
@@ -115,6 +116,14 @@ namespace geosun::splat::gui {
             const std::vector<CameraEntry>& cams,
             float dpi_scale) const;
 
+        int pickPartitionBlock(
+            ImVec2 mouse_pos,
+            ImVec2 rect_min,
+            ImVec2 rect_max,
+            std::span<const geosun::splat::training::partition::PartitionBlockRuntimeInfo> blocks,
+            int selected_idx,
+            float dpi_scale) const;
+
         void drawOverlays(
             ImDrawList* dl,
             ImVec2 rect_min,
@@ -124,6 +133,18 @@ namespace geosun::splat::gui {
             const std::optional<geosun::splat::training::TrainingCropBoxGeometry>& cropbox,
             bool show_cropbox,
             int hovered_frustum_idx = -1) const;
+
+        void drawPartitionOverlays(
+            ImDrawList* dl,
+            ImVec2 rect_min,
+            ImVec2 rect_max,
+            std::span<const geosun::splat::training::partition::PartitionBlockRuntimeInfo> blocks,
+            int active_idx,
+            int selected_idx,
+            int hovered_idx,
+            bool show_blocks,
+            bool show_halo,
+            float dpi_scale) const;
 
         // Interactive 3D orientation axis gizmo in bottom-right corner; returns true if hovered/clicked.
         bool drawOrientationGizmo(

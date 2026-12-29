@@ -735,131 +735,6 @@ namespace {
         EXPECT_EQ(m.faces.size(), 12u);
     }
 
-    mesh::TriangleMesh make_planar_strip_for_seam(const int axis, const float spike) {
-        // Builds a planar quad split into 4 triangles meeting at a center vertex plus
-        // one short interior edge along tangent axis 1.
-        auto map_pt = [axis](const float u, const float v, const float w) -> glm::vec3 {
-            glm::vec3 p(0.0f);
-            p[(axis + 1) % 3] = u;
-            p[(axis + 2) % 3] = v;
-            p[axis] = w;
-            return p;
-        };
-
-        mesh::TriangleMesh m;
-        m.vertices = {
-            map_pt(0.0f, 0.0f, 0.0f),   // 0
-            map_pt(1.0f, 0.0f, 0.0f),   // 1
-            map_pt(1.0f, 1.0f, 0.0f),   // 2
-            map_pt(0.0f, 1.0f, 0.0f),   // 3
-            map_pt(0.48f, 0.50f, 0.0f), // 4 (short edge to 5)
-            map_pt(0.52f, 0.50f, spike),// 5 (spikes along `axis` when spike != 0)
-        };
-        m.faces = {
-            {0u, 1u, 5u},
-            {1u, 2u, 5u},
-            {2u, 4u, 5u},
-            {2u, 3u, 4u},
-            {3u, 0u, 4u},
-            {0u, 5u, 4u},
-        };
-        return m;
-    }
-
-    TEST(MeshCleanupTest, ThinPieceSeamsHorizontalAndVertical) {
-        // Flat XY floor (normal = +Z, axis = 2) and vertical XZ wall (normal = +Y, axis = 1).
-        for (const int axis : {2, 1}) {
-            // In-plane collapse must be accepted.
-            {
-                auto flat = make_planar_strip_for_seam(axis, 0.0f);
-                const std::size_t before_faces = flat.faces.size();
-                const std::size_t collapses = mesh::thin_piece_seams(
-                    flat, axis, /*max_edge_len=*/0.1f, /*plane_tol=*/1e-3f);
-                EXPECT_GE(collapses, 1u) << "axis=" << axis;
-                EXPECT_LT(flat.faces.size(), before_faces) << "axis=" << axis;
-
-                // All surviving triangles must retain right-handed normal strictly along +axis.
-                const int a1 = (axis + 1) % 3;
-                const int a2 = (axis + 2) % 3;
-                for (const auto& f : flat.faces) {
-                    const glm::vec3 e1 = flat.vertices[f.y] - flat.vertices[f.x];
-                    const glm::vec3 e2 = flat.vertices[f.z] - flat.vertices[f.x];
-                    const float n_axis = e1[a1] * e2[a2] - e1[a2] * e2[a1];
-                    EXPECT_GT(n_axis, 0.0f) << "axis=" << axis;
-                }
-            }
-
-            // Out-of-plane spike collapse must be rejected.
-            {
-                auto spiked = make_planar_strip_for_seam(axis, 0.5f);
-                const std::size_t before_faces = spiked.faces.size();
-                EXPECT_FALSE(mesh::seam_collapse_preserves_plane(
-                    spiked.vertices[4], spiked.vertices[5], spiked.vertices[2],
-                    axis, /*normal_cos_min=*/0.9f, /*plane_tol=*/1e-3f))
-                    << "axis=" << axis;
-                // Also rejected even with loose plane_tol via the cross-product normal check.
-                EXPECT_FALSE(mesh::seam_collapse_preserves_plane(
-                    spiked.vertices[4], spiked.vertices[5], spiked.vertices[2],
-                    axis, /*normal_cos_min=*/0.9f, /*plane_tol=*/10.0f))
-                    << "axis=" << axis;
-                const std::size_t collapses = mesh::thin_piece_seams(
-                    spiked, axis, /*max_edge_len=*/0.1f, /*plane_tol=*/1e-3f);
-                EXPECT_EQ(collapses, 0u) << "axis=" << axis;
-                EXPECT_EQ(spiked.faces.size(), before_faces) << "axis=" << axis;
-            }
-        }
-    }
-
-    TEST(MeshCleanupTest, ThinPieceSeamsChainedCollapseValidatesInheritedFaces) {
-        // Builds a manifold planar patch with chained short edges w(0)->u(1)->v(2)
-        // (both length 0.05). All of u's original incident faces degenerate during
-        // w->u or u->v, while inherited face f0=(w, a, b) stays positive for w->u
-        // and flips negative if u->v runs.
-        for (const int axis : {2, 1}) {
-            auto map_pt = [axis](const float s, const float t, const float n) -> glm::vec3 {
-                glm::vec3 p(0.0f);
-                p[(axis + 1) % 3] = s;
-                p[(axis + 2) % 3] = t;
-                p[axis] = n;
-                return p;
-            };
-
-            mesh::TriangleMesh m;
-            m.vertices = {
-                map_pt(0.44f, 0.50f, 0.0f), // 0: w (interior)
-                map_pt(0.49f, 0.50f, 0.0f), // 1: u (interior)
-                map_pt(0.54f, 0.50f, 0.0f), // 2: v (boundary)
-                map_pt(0.52f, 0.56f, 0.0f), // 3: a (boundary)
-                map_pt(0.52f, 0.70f, 0.0f), // 4: b (boundary)
-                map_pt(0.49f, 0.30f, 0.0f), // 5: c (boundary)
-                map_pt(0.35f, 0.50f, 0.0f), // 6: d (boundary)
-            };
-            m.faces = {
-                {0u, 3u, 4u}, // f0: inherited from w; flips if u->v runs
-                {0u, 1u, 3u}, // f1: degenerates on w->u
-                {1u, 2u, 3u}, // f2: degenerates on u->v
-                {0u, 5u, 1u}, // f3: degenerates on w->u
-                {1u, 5u, 2u}, // f4: degenerates on u->v
-                {0u, 4u, 6u}, // f5: keeps w interior
-                {0u, 6u, 5u}, // f6: keeps w interior
-            };
-
-            const std::size_t collapses = mesh::thin_piece_seams(
-                m, axis, /*max_edge_len=*/0.06f, /*plane_tol=*/1e-3f);
-            EXPECT_EQ(collapses, 1u) << "axis=" << axis << " (w->u allowed, u->v must be rejected)";
-            EXPECT_EQ(m.faces.size(), 5u) << "axis=" << axis;
-
-            const int a1 = (axis + 1) % 3;
-            const int a2 = (axis + 2) % 3;
-            for (const auto& f : m.faces) {
-                const glm::vec3 e1 = m.vertices[f.y] - m.vertices[f.x];
-                const glm::vec3 e2 = m.vertices[f.z] - m.vertices[f.x];
-                const float n_axis = e1[a1] * e2[a2] - e1[a2] * e2[a1];
-                EXPECT_GT(n_axis, 0.0f) << "axis=" << axis << " inherited face inverted";
-            }
-        }
-    }
-
     mesh::TriangleMesh make_subdivided_octahedron_sphere(const int subdivisions) {
         mesh::TriangleMesh m;
         m.vertices = {
@@ -2054,6 +1929,96 @@ namespace {
         for (const auto& [ek, cnt] : count_undirected_edges(stream_spheres)) {
             (void)ek;
             EXPECT_NE(cnt, 1) << "Streaming seam welding with capped bridge faces must have 0 open edges on spheres";
+        }
+    }
+
+    TEST(DelaunaySurfaceTest, BisectionOneStepExactOnLinearField) {
+        // Linear occupancy field f(z) = 1.0 - z across z in [0, 1], with iso_level = 0.90
+        // so the exact planar isosurface lies at z = 0.10 (t* = 0.10 along vertical edges).
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        for (int ix = 0; ix < 4; ++ix) {
+            for (int iy = 0; iy < 4; ++iy) {
+                for (const double z : {0.0, 1.0}) {
+                    const double jx = 0.013 * static_cast<double>((ix * 3 + iy * 7 + (z > 0.5 ? 1 : 0)) % 5);
+                    const double jy = 0.011 * static_cast<double>((ix * 5 + iy * 2 + (z > 0.5 ? 2 : 0)) % 5);
+                    pts.emplace_back(static_cast<double>(ix) + jx, static_cast<double>(iy) + jy, z);
+                    occ.push_back(static_cast<float>(1.0 - z));
+                }
+            }
+        }
+
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.90f;
+        opts.bisect_iters = 1;
+        opts.spacing_floor = 0.5f;
+        opts.edge_local_factor = 100.0f;
+        opts.edge_ceiling_factor = 100.0f;
+        opts.edge_occupancy_eval = [](const std::vector<glm::vec3>& queries,
+                                      std::vector<float>& out_occ,
+                                      std::string& /*err*/) -> bool {
+            out_occ.resize(queries.size());
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                out_occ[i] = 1.0f - queries[i].z;
+            }
+            return true;
+        };
+
+        auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+        ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+        ASSERT_GT(res->mesh.vertices.size(), 0u);
+        ASSERT_GT(res->mesh.faces.size(), 0u);
+
+        float max_err = 0.0f;
+        for (const auto& v : res->mesh.vertices) {
+            max_err = std::max(max_err, std::abs(v.z - 0.10f));
+        }
+        EXPECT_LT(max_err, 1.0e-4f) << "1-step bisection on exact linear field must not teleport root away from z=0.10";
+    }
+
+    TEST(DelaunaySurfaceTest, BisectionHandlesNonFiniteAndFlatBrackets) {
+        std::vector<glm::dvec3> pts;
+        std::vector<float> occ;
+        for (int ix = 0; ix < 3; ++ix) {
+            for (int iy = 0; iy < 3; ++iy) {
+                for (const double z : {0.0, 1.0}) {
+                    const double jx = 0.017 * static_cast<double>((ix * 3 + iy * 5 + (z > 0.5 ? 1 : 0)) % 5);
+                    const double jy = 0.013 * static_cast<double>((ix * 2 + iy * 7 + (z > 0.5 ? 2 : 0)) % 5);
+                    pts.emplace_back(static_cast<double>(ix) + jx, static_cast<double>(iy) + jy, z);
+                    occ.push_back(z < 0.5 ? 0.9f : 0.1f);
+                }
+            }
+        }
+
+        mesh::DelaunaySurfaceOptions opts;
+        opts.iso_level = 0.5f;
+        opts.bisect_iters = 2;
+        opts.spacing_floor = 0.5f;
+        opts.edge_local_factor = 100.0f;
+        opts.edge_ceiling_factor = 100.0f;
+        opts.edge_occupancy_eval = [](const std::vector<glm::vec3>& queries,
+                                      std::vector<float>& out_occ,
+                                      std::string& /*err*/) -> bool {
+            out_occ.resize(queries.size());
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                if ((i % 3u) == 0u) {
+                    out_occ[i] = std::numeric_limits<float>::quiet_NaN();
+                } else if ((i % 3u) == 1u) {
+                    out_occ[i] = 0.5f; // exact plateau at iso_level
+                } else {
+                    out_occ[i] = 0.9f - 0.8f * queries[i].z;
+                }
+            }
+            return true;
+        };
+
+        auto res = mesh::run_exact_delaunay_surface(pts, occ, {}, opts);
+        ASSERT_TRUE(res.has_value()) << (res ? "" : res.error());
+        ASSERT_GT(res->mesh.vertices.size(), 0u);
+        for (const auto& v : res->mesh.vertices) {
+            EXPECT_TRUE(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z));
+            EXPECT_GE(v.z, -1.0e-5f);
+            EXPECT_LE(v.z, 1.0f + 1.0e-5f);
         }
     }
 

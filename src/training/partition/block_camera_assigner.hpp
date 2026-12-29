@@ -9,20 +9,27 @@
 #include <glm/glm.hpp>
 
 #include <cstddef>
+#include <expected>
 #include <memory>
 #include <span>
+#include <stop_token>
+#include <string>
 #include <vector>
+
+namespace geosun::splat::core {
+    class SplatData;
+}
 
 namespace geosun::splat::training::partition {
 
     struct BlockCameraAssignerConfig {
-        double max_range_m = 50.0;
-        double tau_vis = 0.05;
+        double max_range_m = 0.0; // <= 0 auto-derives from median block XY span
+        double tau_vis = 0.06;
+        double cumulative_vis_stop = 0.85;
+        double min_cov_share = 0.01;
+        int assign_render_max_width = 384;
         std::size_t max_blocks_per_camera = 4u;
         std::size_t min_cameras_per_block = 16u;
-        // 0 = unbounded; when > 0 caps extreme camera clusters in a single block while
-        // preserving spatial uniformity.
-        std::size_t max_cameras_per_block = 0u;
     };
 
     struct CameraAssignmentSummary {
@@ -34,16 +41,20 @@ namespace geosun::splat::training::partition {
         std::size_t max_cameras_in_any_block = 0;
     };
 
-    // O(1)-multiplicity metric-LAS local camera assignment:
-    // Each camera is assigned only to nearby blocks (<= max_range_m from Core U Halo)
-    // whose sampled 3D geometry falls inside the camera's forward hemisphere/FOV with
-    // visibility share >= tau_vis (or that contain the camera center), capped to at most
-    // `max_blocks_per_camera` highest-scoring blocks per camera -> O(S) total training time.
-    // Every block is guaranteed at least min(min_cameras_per_block, cameras.size()) cameras.
-    [[nodiscard]] CameraAssignmentSummary assign_cameras_to_blocks(
+    // Trivial assignment summary for 0- or 1-block plans (all cameras assigned to block 0).
+    [[nodiscard]] CameraAssignmentSummary make_single_block_camera_assignment(
+        std::size_t num_blocks,
+        std::size_t num_cameras);
+
+    // 3DGUT forward-only occlusion-aware camera assignment using the coarse scaffold model
+    // and a CUDA per-block visibility histogram over median depth/id intersections.
+    // Returns an explicit error (never falls back to CPU assignment) on CUDA/render failure
+    // or if tile batching still triggers at the 64 px resolution floor.
+    [[nodiscard]] std::expected<CameraAssignmentSummary, std::string> assign_cameras_to_blocks_rendered(
         const PartitionPlan& plan,
         std::span<const std::shared_ptr<core::Camera>> cameras,
-        std::span<const glm::dvec3> scene_sample_points,
-        const BlockCameraAssignerConfig& config = {});
+        core::SplatData& coarse_model,
+        const BlockCameraAssignerConfig& config = {},
+        std::stop_token stop = {});
 
 } // namespace geosun::splat::training::partition

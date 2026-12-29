@@ -60,62 +60,6 @@ namespace geosun::splat::training {
         return {};
     }
 
-    void Trainer::adopt_legacy_view_uids() {
-        if (legacy_view_uids_.empty() || !train_dataset_)
-            return;
-        const auto legacy = [&](const int uid) {
-            const auto it = legacy_view_uids_.find(uid);
-            return it == legacy_view_uids_.end() ? uid : it->second;
-        };
-        // Both id schemes keep the order of the views and no view's id exceeds its earlier one, so the slot count
-        // tells them apart: equal counts mean equal ids.
-        if (bilateral_grid_) {
-            const auto slots = camera_slot_count();
-            int legacy_slots = 0;
-            for (const auto& camera : scene_->getAllCameras())
-                legacy_slots = std::max(legacy_slots, camera->uid() + 1);
-            for (const auto& dataset : {train_dataset_, val_dataset_})
-                if (dataset)
-                    for (const auto& camera : dataset->get_cameras())
-                        legacy_slots = std::max(legacy_slots, legacy(camera->uid()) + 1);
-            if (slots && bilateral_grid_->num_images() != *slots && bilateral_grid_->num_images() == legacy_slots) {
-                LOG_WARN("The checkpoint's bilateral grid indexes pinhole views by the ids of an earlier version; "
-                         "restarting the bilateral grid");
-                bilateral_grid_.reset();
-                if (auto init = initialize_bilateral_grid(); !init)
-                    LOG_WARN("Failed to restart the bilateral grid: {}", init.error());
-            }
-        }
-        // PPISP numbers its frames in training order, which the ids do not change: renaming the frames maps them.
-        if (ppisp_) {
-            const auto& cameras = train_dataset_->get_cameras();
-            const auto known = [&](const auto& id) {
-                return std::ranges::all_of(cameras, [&](const auto& camera) { return ppisp_->is_known_frame(id(camera->uid())); });
-            };
-            // Earlier ids show as a frame beyond every id of this run, or as training views that are only known by
-            // their earlier ids.
-            const auto slots = camera_slot_count();
-            const bool beyond = slots && std::ranges::any_of(legacy_view_uids_, [&](const auto& ids) {
-                                    return ids.second >= *slots && ppisp_->is_known_frame(ids.second);
-                                });
-            if (beyond || (!known(std::identity{}) && known(legacy))) {
-                // Every view of the run is renamed, the held-out ones too: left alone, their earlier ids are the
-                // ids other views have now.
-                std::unordered_map<int, int> renamed;
-                for (const auto& [uid, earlier] : legacy_view_uids_)
-                    renamed.emplace(earlier, uid);
-                if (ppisp_->rename_frames(renamed)) {
-                    LOG_INFO("PPISP: mapped {} pinhole views from the ids of an earlier version", renamed.size());
-                } else {
-                    LOG_WARN("The checkpoint's PPISP frames cannot be mapped to the pinhole views; restarting PPISP");
-                    ppisp_.reset();
-                    if (auto init = initialize_ppisp(); !init)
-                        LOG_WARN("Failed to restart PPISP: {}", init.error());
-                }
-            }
-        }
-    }
-
     std::expected<void, std::string> Trainer::initialize_bilateral_grid() {
         camera_light_grid_.reset();
         camera_veiling_glare_.reset();
@@ -236,8 +180,21 @@ namespace geosun::splat::training {
         }
     }
 
+    int Trainer::bilateral_frame_slot_for(const int uid) const {
+        if (bilateral_frame_slot_map_.empty()) {
+            return uid;
+        }
+        const auto it = bilateral_frame_slot_map_.find(uid);
+        if (it == bilateral_frame_slot_map_.end()) {
+            throw std::out_of_range(std::format(
+                "Trainer::bilateral_frame_slot_for: camera UID {} not found in frozen bilateral frame map",
+                uid));
+        }
+        return it->second;
+    }
+
     int Trainer::camera_light_slot_for(const int camera_id) const {
-        if (!camera_light_grid_) {
+        if (!camera_light_grid_ && !camera_veiling_glare_) {
             return -1;
         }
         const auto it = camera_light_slot_map_.find(camera_id);
@@ -249,10 +206,7 @@ namespace geosun::splat::training {
         return std::max(1, grid_start / 4);
     }
 
-    void Trainer::resolve_global_depth_bounds() {
-        if (global_depth_bounds_ready_) {
-            return;
-        }
+    std::array<float, 3> Trainer::compute_global_depth_bounds() const {
         std::vector<float> min_ds;
         std::vector<float> max_ds;
         if (depth_anchor_fit_attempted_) {
@@ -275,8 +229,7 @@ namespace geosun::splat::training {
         }
         float d_lo = 0.2f;
         float d_hi = 10.0f;
-        const bool used_metric = !min_ds.empty() && !max_ds.empty();
-        if (used_metric) {
+        if (!min_ds.empty() && !max_ds.empty()) {
             std::sort(min_ds.begin(), min_ds.end());
             std::sort(max_ds.begin(), max_ds.end());
             const float p05_min = min_ds[static_cast<size_t>(0.05 * static_cast<double>(min_ds.size() - 1))];
@@ -290,12 +243,20 @@ namespace geosun::splat::training {
             d_lo = std::max(0.05f, 0.05f * s);
             d_hi = std::max(d_lo * 4.0f, 3.0f * s);
         }
-        global_depth_log_lo_ = std::log(d_lo);
-        global_depth_log_hi_ = std::log(d_hi);
-        global_depth_max_d_ = d_hi;
+        return {std::log(d_lo), std::log(d_hi), d_hi};
+    }
+
+    void Trainer::resolve_global_depth_bounds() {
+        if (global_depth_bounds_ready_ || global_depth_bounds_frozen_) {
+            return;
+        }
+        const auto bounds = compute_global_depth_bounds();
+        global_depth_log_lo_ = bounds[0];
+        global_depth_log_hi_ = bounds[1];
+        global_depth_max_d_ = bounds[2];
         global_depth_bounds_ready_ = true;
-        LOG_INFO("Camera active-light global depth range: [{:.2f}m, {:.2f}m] ({})",
-                 d_lo, d_hi, used_metric ? "metric_anchors" : "scene_scale");
+        LOG_INFO("Camera active-light global depth range: [{:.2f}m, {:.2f}m]",
+                 std::exp(global_depth_log_lo_), std::exp(global_depth_log_hi_));
     }
 
     std::expected<void, std::string> attach_rolling_shutter_from_dataset(
@@ -346,11 +307,6 @@ namespace geosun::splat::training {
             config.final_lr_factor = 0.05;
             config.exposure_mean = 0.0f;
             config.color_mean = 0.0f;
-            config.crf_channel = 0.0f;
-            config.vig_center = 0.0f;
-            config.vig_non_pos = 0.0f;
-            config.vig_channel = 0.0f;
-            config.vig_alpha_l2 = 0.0f;
             config.color_l2 = 0.0f;
 
             ppisp_ = std::make_unique<PPISP>(get_total_iterations(), config);
@@ -476,14 +432,6 @@ namespace geosun::splat::training {
         return ppisp_->apply_with_exposure(rgb_chw, camera_id, 0.0f);
     }
 
-    int Trainer::ppisp_camera_index(const int camera_uid, const int camera_id) const {
-        if (ppisp_->is_known_frame(camera_uid)) {
-            return ppisp_->camera_index(ppisp_->camera_for_frame(camera_uid));
-        }
-        // A held-out view of a training camera takes that camera's ISP and controller.
-        return ppisp_->is_known_camera(camera_id) ? ppisp_->camera_index(camera_id) : 0;
-    }
-
     geosun::splat::core::Tensor Trainer::applyPPISPForViewport(const geosun::splat::core::Tensor& rgb, const int camera_uid,
                                                      const PPISPViewportOverrides& overrides) const {
         const auto params = getParams();
@@ -509,9 +457,8 @@ namespace geosun::splat::training {
             if (overrides.isIdentity()) {
                 result = ppisp_->apply_with_exposure(rgb_chw, neutral_camera, 0.0f);
             } else {
-                const auto zero_ctrl = geosun::splat::core::Tensor::zeros({1, 9}, geosun::splat::core::Device::CUDA);
-                result = ppisp_->apply_with_controller_params_and_overrides(
-                    rgb_chw, zero_ctrl, ppisp_->camera_index(neutral_camera), toRenderOverrides(overrides));
+                result = ppisp_->apply_with_exposure_and_overrides(
+                    rgb_chw, neutral_camera, 0.0f, toRenderOverrides(overrides));
             }
         } else {
             // Manual viewport overrides should remain usable on novel views even without a controller.

@@ -519,6 +519,7 @@ namespace geosun::splat::mesh {
             // Resolve world-origin-aligned macro-tile and leaf grid dimensions so every leaf cut
             // plane aligns exactly with macro-tile boundaries.
             float target_macro_m = settings.macro_tile_size;
+#ifndef GSPLAT_DELIVERY_MODE
             if (!(target_macro_m > 0.0f)) {
                 if (const auto env_m = core::environment::value("GSPLAT_MESH_MACRO_TILE_M");
                     env_m && !env_m->empty()) {
@@ -529,6 +530,7 @@ namespace geosun::splat::mesh {
                     }
                 }
             }
+#endif
             if (!(target_macro_m > 0.0f)) {
                 const double vram_gb = io::query_training_gpu_vram_gib().value_or(12.0);
                 target_macro_m = (vram_gb <= 10.0) ? 50.0f : ((vram_gb <= 16.0) ? 100.0f : 200.0f);
@@ -1231,7 +1233,11 @@ namespace geosun::splat::mesh {
             scratch_dir = std::filesystem::path(".");
         }
 
+#ifndef GSPLAT_DELIVERY_MODE
         const bool env_force_stream = core::environment::flag("GSPLAT_MESH_TILED_STREAMING", false);
+#else
+        constexpr bool env_force_stream = false;
+#endif
         const bool use_tiled_streaming =
             settings.from_mesh_path.empty() &&
             settings.tiled_streaming != MeshTiledStreamingMode::Disabled &&

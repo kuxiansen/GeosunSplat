@@ -111,12 +111,21 @@ namespace geosun::splat::gui {
         plot_loss_visible = {true, false, false, false, false, false, false};
         plot_expanded_card = -1;
         nav_render_pending = false;
+        rad_stream_poll_pending = false;
         training_render_pending = false;
         main_tab = 0;
         zen_mode = false;
         has_unexported_result = false;
         output_dir_confirmed_for_scene = false;
         run_options.output_dir.clear();
+        run_options.partition_holdout_eval_views = false;
+        run_options.partition_config_override.reset();
+        run_options.partition_config_lock_geometry = false;
+        outliner_list_tab = 0;
+        selected_partition_block_idx = -1;
+        hovered_partition_block_idx = -1;
+        last_seen_partition_stage_epoch = 0;
+        rad_suspended_for_mesh = false;
         resume_ckpt_path.clear();
         resume_ckpt_info.reset();
         pre_resume_params_backup.reset();
@@ -455,14 +464,29 @@ namespace geosun::splat::gui {
             showToast(error_out, ImGui::GetTime(), ToastLevel::Warning);
             return false;
         }
+        // Release any active .rad VRAM streaming pool + memory-mapped standalone preview BEFORE
+        // cleaning existing artifacts (prevents Windows sharing violations on .rad / .rad.meta overwrite
+        // and protects 8 GB VRAM).
+        renderer.releaseRadPool();
+        session.releaseStandalonePreview();
+        rad_stream_poll_pending = false;
+        rad_suspended_for_mesh = false;
+
         if (clean_existing && !opts.output_dir.empty()) {
             if (auto clean_res = app::RunArtifacts::clean_run_artifacts_for_overwrite(
-                    opts.output_dir, opts.output_stem, resume_ckpt);
+                    opts.output_dir, opts.output_stem, resume_ckpt, /*cleanup_partition_artifacts=*/true);
                 !clean_res) {
                 error_out = clean_res.error();
                 banner_error = error_out;
                 return false;
             }
+        }
+
+        selected_partition_block_idx = -1;
+        hovered_partition_block_idx = -1;
+        last_seen_partition_stage_epoch = 0;
+        if (resume_ckpt.empty() && session.willUsePartitioning(opts.partition_mode, policy_defaults.optimization.max_cap)) {
+            main_tab = 0;
         }
 
         run_options = opts;
@@ -622,20 +646,6 @@ namespace geosun::splat::gui {
 
     void GuiAppContext::resetUiScale() {
         setUiScale(1.0f);
-    }
-
-    void GuiAppContext::cycleUiScale() {
-        int nearest = 0;
-        float best_dist = 1e9f;
-        for (int i = 0; i < static_cast<int>(kUiScalePresets.size()); ++i) {
-            const float d = std::abs(kUiScalePresets[static_cast<size_t>(i)] - ui_scale_multiplier);
-            if (d < best_dist) {
-                best_dist = d;
-                nearest = i;
-            }
-        }
-        const int next = (nearest + 1) % static_cast<int>(kUiScalePresets.size());
-        setUiScale(kUiScalePresets[static_cast<size_t>(next)]);
     }
 
     void GuiAppContext::showToast(
