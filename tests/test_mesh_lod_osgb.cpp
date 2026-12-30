@@ -1456,17 +1456,14 @@ TEST(OsgbWriterTest, BinaryV91RoundTripAndZeroDuplicateJpeg) {
     EXPECT_EQ(plod.range_mode, 1); // PIXEL_SIZE_ON_SCREEN
     EXPECT_EQ(plod.num_unexpirable, 1u);
     EXPECT_EQ(plod.inline_child_count, 1u);
-    ASSERT_EQ(plod.ranges.size(), 3u);
+    ASSERT_EQ(plod.ranges.size(), 2u);
     EXPECT_FLOAT_EQ(plod.ranges[0].first, 0.0f);
     EXPECT_FLOAT_EQ(plod.ranges[0].second, 768.0f);
     EXPECT_FLOAT_EQ(plod.ranges[1].first, 768.0f);
     EXPECT_FLOAT_EQ(plod.ranges[1].second, std::numeric_limits<float>::max());
-    EXPECT_FLOAT_EQ(plod.ranges[2].first, 768.0f);
-    EXPECT_FLOAT_EQ(plod.ranges[2].second, std::numeric_limits<float>::max());
-    ASSERT_EQ(plod.file_names.size(), 3u);
+    ASSERT_EQ(plod.file_names.size(), 2u);
     EXPECT_TRUE(plod.file_names[0].empty());
-    EXPECT_EQ(plod.file_names[1], "Tile_+000_+000_L1_0.osgb");
-    EXPECT_EQ(plod.file_names[2], "Tile_+000_+000_L1_1.osgb");
+    EXPECT_EQ(plod.file_names[1], "Tile_+000_+000_C1.osgb");
     EXPECT_EQ(plod.file_names[1].find('\\'), std::string::npos);
 
     // Exactly ONE geometry and ONE embedded JPEG for the 64,800-face single-page node.
@@ -1504,28 +1501,31 @@ TEST(OsgbWriterTest, BinaryV91RoundTripAndZeroDuplicateJpeg) {
         EXPECT_LT(std::abs(v.z), 5.0f);
     }
 
-    // Verify leaf node omits PagedLOD wrapper and emits Group -> MatrixTransform -> Geode.
-    const auto leaf_path = out_dir / "Data" / "Tile_+000_+000" / "Tile_+000_+000_L1_0.osgb";
-    ASSERT_TRUE(fs::exists(leaf_path));
-    const ParsedOsgScene leaf = parse_osgb_v91(leaf_path);
-    EXPECT_EQ(leaf.version, 91u);
-    EXPECT_EQ(leaf.attributes, 0u);
-    EXPECT_EQ(leaf.trailing_bytes, 0u);
-    EXPECT_TRUE(leaf.paged_lods.empty()) << "Leaf node must omit degenerate PagedLOD wrapper";
-    EXPECT_EQ(leaf.geode_count, 1u);
-    ASSERT_EQ(leaf.matrices.size(), 1u);
-    // OSG accumulates MatrixTransform matrices down the graph, so each node file stores its
-    // translation relative to its parent node's `local_origin` (macro-root parent origin == 0).
-    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][0], -12.5);
-    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][1], 0.0);
-    EXPECT_DOUBLE_EQ(leaf.matrices[0][3][2], 0.0);
-    // Composing root + leaf recovers the absolute world origin of the leaf.
-    const glm::dvec3 leaf_world_origin =
-        glm::dvec3(root.matrices[0][3]) + glm::dvec3(leaf.matrices[0][3]);
-    EXPECT_DOUBLE_EQ(leaf_world_origin.x, kOrigin.x - 12.5);
-    EXPECT_DOUBLE_EQ(leaf_world_origin.y, kOrigin.y);
-    EXPECT_DOUBLE_EQ(leaf_world_origin.z, kOrigin.z);
-    ASSERT_EQ(leaf.images.size(), 1u);
+    // Verify the child aggregate inlines one whole level: Group -> MatrixTransform -> Geode per
+    // leaf, so a single paging request replaces the parent without leaving sibling holes.
+    const auto children_path = out_dir / "Data" / "Tile_+000_+000" / "Tile_+000_+000_C1.osgb";
+    ASSERT_TRUE(fs::exists(children_path));
+    const ParsedOsgScene children = parse_osgb_v91(children_path);
+    EXPECT_EQ(children.version, 91u);
+    EXPECT_EQ(children.attributes, 0u);
+    EXPECT_EQ(children.trailing_bytes, 0u);
+    EXPECT_TRUE(children.paged_lods.empty()) << "Leaf children must omit degenerate PagedLOD wrappers";
+    EXPECT_EQ(children.geode_count, 2u);
+    ASSERT_EQ(children.matrices.size(), 2u);
+    // OSG accumulates MatrixTransform matrices down the graph, so each child stores its
+    // translation relative to its parent node's `local_origin`.
+    EXPECT_DOUBLE_EQ(children.matrices[0][3][0], -12.5);
+    EXPECT_DOUBLE_EQ(children.matrices[0][3][1], 0.0);
+    EXPECT_DOUBLE_EQ(children.matrices[0][3][2], 0.0);
+    EXPECT_DOUBLE_EQ(children.matrices[1][3][0], 12.5);
+    // Composing root + child recovers the absolute world origin of the child.
+    const glm::dvec3 child_world_origin =
+        glm::dvec3(root.matrices[0][3]) + glm::dvec3(children.matrices[0][3]);
+    EXPECT_DOUBLE_EQ(child_world_origin.x, kOrigin.x - 12.5);
+    EXPECT_DOUBLE_EQ(child_world_origin.y, kOrigin.y);
+    EXPECT_DOUBLE_EQ(child_world_origin.z, kOrigin.z);
+    ASSERT_EQ(children.images.size(), 2u);
+    EXPECT_FALSE(fs::exists(out_dir / "Data" / "Tile_+000_+000" / "Tile_+000_+000_L1_0.osgb"));
 }
 
 TEST(OsgbWriterTest, MetadataXmlModes) {

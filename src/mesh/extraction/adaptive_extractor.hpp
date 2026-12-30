@@ -44,4 +44,11 @@ namespace geosun::splat::mesh {
         const MeshProgressCallback& progress = {},
         std::stop_token stop = {});
 
+    // Derives the automatic voxel size (`0.65 x median Gaussian center spacing`, clamped to
+    // [0.015, 0.20] m) from the splat model alone, without running surface extraction. Paths that
+    // skip extraction (`--from-mesh`) need it so texture texel size keeps following the photo/GSD
+    // scale instead of the loaded mesh's triangle size.
+    [[nodiscard]] std::expected<float, std::string> derive_auto_voxel_size(
+        const core::SplatData& model);
+
 } // namespace geosun::splat::mesh

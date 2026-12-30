@@ -91,7 +91,7 @@ namespace {
         EXPECT_EQ(s.preset, geosun::splat::mesh::MeshQualityPreset::High);
         EXPECT_FLOAT_EQ(s.voxel_size, 0.02f);
         EXPECT_EQ(s.extract_max_width, 2048);
-        EXPECT_EQ(s.texture_size, 4096);
+        EXPECT_EQ(s.texture_size, 2048);
         EXPECT_EQ(s.from_mesh_path, fs::path("base.ply"));
         EXPECT_TRUE(s.osgb_write_metadata);
         EXPECT_EQ(s.osgb_srs, "EPSG:4547");
@@ -116,7 +116,7 @@ namespace {
         ASSERT_TRUE(res_rev->mesh_settings.has_value());
         EXPECT_EQ(res_rev->mesh_settings->preset, geosun::splat::mesh::MeshQualityPreset::High);
         EXPECT_FLOAT_EQ(res_rev->mesh_settings->voxel_size, 0.03f);
-        EXPECT_EQ(res_rev->mesh_settings->texture_size, 4096);
+        EXPECT_EQ(res_rev->mesh_settings->texture_size, 2048);
     }
 
     TEST(MeshCliTest, PlyFileOutputResolvesParentLogDir) {

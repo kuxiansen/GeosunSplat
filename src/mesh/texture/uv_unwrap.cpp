@@ -402,6 +402,9 @@ namespace geosun::splat::mesh {
             int pack_w = 1;
             int pack_h = 1;
             bool oversized = false;
+            double applied_scale = 1.0; // < 1 when the page cap forced the chart to shrink
+            int raw_content_w = 1;      // chart size before the cap, in pixels
+            int raw_content_h = 1;
         };
 
         [[nodiscard]] PackDims compute_pack_dims(
@@ -429,6 +432,8 @@ namespace geosun::splat::mesh {
 
             int cw = to_content(su);
             int ch = to_content(sv);
+            d.raw_content_w = cw;
+            d.raw_content_h = ch;
             d.oversized = (cw > max_content || ch > max_content);
             if (d.oversized) {
                 const double max_span = static_cast<double>(std::max(0, max_content - 1));
@@ -439,6 +444,7 @@ namespace geosun::splat::mesh {
                 cw = std::clamp(to_content(su), 1, max_content);
                 ch = std::clamp(to_content(sv), 1, max_content);
             }
+            d.applied_scale = scale;
 
             d.span_u = su;
             d.span_v = sv;
@@ -1249,6 +1255,10 @@ namespace geosun::splat::mesh {
             }
         };
 
+        std::size_t charts_downscaled = 0u;
+        double worst_chart_scale = 1.0;
+        int largest_chart_px = 0;
+
         auto emit_chart_recursive = [&](
                                         auto&& self,
                                         std::vector<std::uint32_t> faces_in,
@@ -1310,6 +1320,14 @@ namespace geosun::splat::mesh {
                         }
                     }
                 }
+            }
+
+            largest_chart_px = std::max(largest_chart_px, std::max(dims.raw_content_w, dims.raw_content_h));
+            if (dims.oversized) {
+                // Splitting failed, so this chart keeps a shrunk pixel density; the page cap, not
+                // the requested texel size, decided its detail level.
+                ++charts_downscaled;
+                worst_chart_scale = std::min(worst_chart_scale, dims.applied_scale);
             }
 
             PackChart pc;
@@ -1563,6 +1581,11 @@ namespace geosun::splat::mesh {
                 dst.face_page.push_back(pc.page);
             }
         }
+
+        result.charts_downscaled = charts_downscaled;
+        result.chart_count = pack_charts.size();
+        result.worst_chart_scale = worst_chart_scale;
+        result.largest_chart_px = largest_chart_px;
 
         return result;
     }

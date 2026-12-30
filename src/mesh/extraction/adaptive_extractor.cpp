@@ -1487,4 +1487,19 @@ namespace geosun::splat::mesh {
             progress, stop, nullptr);
     }
 
+    std::expected<float, std::string> derive_auto_voxel_size(const core::SplatData& model) {
+        const std::size_t num_splats = static_cast<std::size_t>(model.size());
+        if (num_splats < 16u) {
+            return std::unexpected("Insufficient Gaussians to derive an automatic voxel size");
+        }
+        core::Tensor d_means =
+            model.means_raw().to(core::Device::CUDA).to(core::DataType::Float32).contiguous();
+        const auto h_means = d_means.cpu().contiguous().to_vector();
+        const auto spacing = estimate_spatial_spacing(h_means, num_splats);
+        if (!spacing) {
+            return std::unexpected(spacing.error());
+        }
+        return std::clamp(kAutoVoxelDetail * (*spacing), kAutoVoxelMin, kAutoVoxelMax);
+    }
+
 } // namespace geosun::splat::mesh

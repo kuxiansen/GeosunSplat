@@ -53,7 +53,9 @@ namespace geosun::splat::mesh {
             s.smooth_iters = 2;
             s.leaf_target_faces = 60000;
             s.lod_switch_pixels = 1024.0f;
-            s.texture_size = 4096;
+            // Page side only bounds atlas packing granularity (memory per page); texel density is
+            // driven by the texel voxel, so this does not change sharpness.
+            s.texture_size = 2048;
             s.jpeg_quality = 95;
             break;
         }

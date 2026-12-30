@@ -63,6 +63,33 @@ namespace geosun::splat::mesh {
             return ext == ".ply";
         }
 
+        // A node's own geometry only becomes too coarse once it covers more pixels than its atlas
+        // has texels across, so the switch point is the atlas side (the square root of its total
+        // texels). One global pixel threshold instead expands every level at the same on-screen
+        // size, which keeps 4096-square atlases resident while they cover a few hundred pixels and
+        // pins every already-drawn ancestor atlas that can no longer be expired.
+        //
+        // `osg::LOD::PIXEL_SIZE_ON_SCREEN` compares ranges against the bounds' screen-space
+        // *radius* (osg/CullingSet: radius / (center . pixelSizeVector); see also
+        // osgUtil/CullVisitor -> LOD::clampedPixelSize), while the atlas side is a diameter, so the
+        // threshold is halved. Without the halving every atlas wider than ~2x the viewport height
+        // (2048-square pages here) becomes unreachable in practice and the finer level never loads.
+        [[nodiscard]] float texel_matched_switch_pixels(
+            const std::vector<int>& page_sides,
+            const float fallback_pixels) noexcept {
+            std::uint64_t total_texels = 0u;
+            for (const int side : page_sides) {
+                if (side > 0) {
+                    const auto px = static_cast<std::uint64_t>(side);
+                    total_texels += px * px;
+                }
+            }
+            if (total_texels == 0u) {
+                return fallback_pixels;
+            }
+            return 0.5f * static_cast<float>(std::sqrt(static_cast<double>(total_texels)));
+        }
+
         [[nodiscard]] std::string model_stem_or_default(const MeshInputScene& scene) {
             if (!scene.model_path.empty()) {
                 const std::string stem = core::path_to_utf8(scene.model_path.stem());
@@ -919,6 +946,10 @@ namespace geosun::splat::mesh {
                     tile_page_offsets.reserve(tile_tree.nodes.size());
                     std::size_t tile_pages = 0u;
                     std::uint64_t tile_est_bytes = 0u;
+                    std::size_t tile_charts_downscaled = 0u;
+                    std::size_t tile_chart_count = 0u;
+                    double tile_worst_scale = 1.0;
+                    int tile_largest_chart_px = 0;
                     for (std::size_t ni = 0u; ni < tile_tree.nodes.size(); ++ni) {
                         if (!(*unwrap_res)[ni]) {
                             return std::unexpected(std::format(
@@ -931,12 +962,39 @@ namespace geosun::splat::mesh {
                             tile_est_bytes += std::max<std::uint64_t>(kMinEstimatedPageBytes, (px * px * 3u) / 4u);
                         }
                         tile_pages += (*unwrap_res)[ni]->page_sizes.size();
+                        tile_charts_downscaled += (*unwrap_res)[ni]->charts_downscaled;
+                        tile_chart_count += (*unwrap_res)[ni]->chart_count;
+                        tile_worst_scale = std::min(tile_worst_scale, (*unwrap_res)[ni]->worst_chart_scale);
+                        tile_largest_chart_px =
+                            std::max(tile_largest_chart_px, (*unwrap_res)[ni]->largest_chart_px);
+                        if (!tile_tree.nodes[ni].children.empty()) {
+                            tile_tree.nodes[ni].switch_px = texel_matched_switch_pixels(
+                                (*unwrap_res)[ni]->page_sizes, settings.lod_switch_pixels);
+                        }
                         unwrapped_ok.push_back(std::move(*(*unwrap_res)[ni]));
                         tile_tree.nodes[ni].mesh = TriangleMesh{};
                     }
                     if (tile_pages == 0u) {
                         return std::unexpected(std::format(
                             "UV unwrap produced zero pages for macro-tile '{}'", tile.id));
+                    }
+                    if (tile_charts_downscaled > 0u) {
+                        LOG_WARN("Mesh: texture size cap {} px shrank {} of {} charts in macro-tile "
+                                 "'{}' (worst {:.2f}x, largest chart {} px) because a chart cannot "
+                                 "span pages; that detail is limited by the page cap, not the texel size",
+                                 settings.texture_size,
+                                 tile_charts_downscaled,
+                                 tile_chart_count,
+                                 tile.id,
+                                 tile_worst_scale,
+                                 tile_largest_chart_px);
+                    } else {
+                        LOG_INFO("Mesh: texture size cap {} px shrank no charts in macro-tile '{}' "
+                                 "({} charts, largest {} px)",
+                                 settings.texture_size,
+                                 tile.id,
+                                 tile_chart_count,
+                                 tile_largest_chart_px);
                     }
 
                     auto tile_ps_res = PageStore::create(scratch_dir, tile_pages, tile_est_bytes);
@@ -1084,6 +1142,17 @@ namespace geosun::splat::mesh {
                             "UV unwrap failed for upper pyramid node '{}': {}", up.node.id, (*uw_res)[0].error()));
                     }
                     UnwrapResult uw = std::move(*(*uw_res)[0]);
+                    up.node.switch_px = texel_matched_switch_pixels(uw.page_sizes, settings.lod_switch_pixels);
+                    if (uw.charts_downscaled > 0u) {
+                        LOG_WARN("Mesh: texture size cap {} px shrank {} of {} charts in upper node "
+                                 "'{}' (worst {:.2f}x, largest {} px)",
+                                 settings.texture_size,
+                                 uw.charts_downscaled,
+                                 uw.chart_count,
+                                 up.node.id,
+                                 uw.worst_chart_scale,
+                                 uw.largest_chart_px);
+                    }
                     const std::size_t up_pages = uw.page_sizes.size();
                     std::uint64_t up_bytes = 0u;
                     for (const int side : uw.page_sizes) {
@@ -1293,6 +1362,10 @@ namespace geosun::splat::mesh {
         // Stage 1: Load existing mesh PLY (--from-mesh) or run M1 adaptive surface extraction.
         TriangleMesh mesh;
         float resolved_voxel = settings.voxel_size;
+        // Drives texture texel size. It follows the photo/GSD scale (splat center spacing) and is
+        // only overridden for `--from-mesh`, where the loaded mesh's median edge length is a
+        // topology artifact that would coarsen every atlas page by the mesh/mesh decimation ratio.
+        float texel_voxel = 0.0f;
         std::optional<FaceViewSelection> reusable_view_sel;
         if (!settings.from_mesh_path.empty()) {
             if (progress) {
@@ -1306,6 +1379,18 @@ namespace geosun::splat::mesh {
             result.stats.extracted_vertices = mesh.vertices.size();
             result.stats.extracted_faces = mesh.faces.size();
             resolved_voxel = derive_cleanup_voxel_size(mesh, settings.voxel_size);
+            // `resolved_voxel` above is the mesh's median edge: right for cleanup/simplification,
+            // wrong for texture texel size (it tracks how much the input mesh was decimated, not
+            // how much detail the photos hold). Re-derive the texel driver from splat spacing so
+            // `--from-mesh` matches the extraction path.
+            if (!(settings.voxel_size > 0.0f) && !(settings.texel_size > 0.0f)) {
+                if (const auto auto_voxel = derive_auto_voxel_size(*scene.model)) {
+                    texel_voxel = *auto_voxel;
+                    LOG_INFO("Mesh: --from-mesh texel voxel {:.4f} m (splat spacing) vs mesh edge "
+                             "voxel {:.4f} m (cleanup only)",
+                             texel_voxel, resolved_voxel);
+                }
+            }
             if (progress) {
                 progress({MeshStage::Loading, 100.0f, "Input mesh PLY loaded"});
             }
@@ -1321,6 +1406,7 @@ namespace geosun::splat::mesh {
             if (!(resolved_voxel > 0.0f)) {
                 resolved_voxel = derive_cleanup_voxel_size(mesh, settings.voxel_size);
             }
+            texel_voxel = resolved_voxel;
 
             if (stop.stop_requested()) {
                 return std::unexpected("Mesh pipeline cancelled");
@@ -1526,7 +1612,11 @@ namespace geosun::splat::mesh {
         const float effective_texel_size =
             (settings.texel_size > 0.0f)
                 ? settings.texel_size
-                : std::clamp(auto_texel_factor * std::max(resolved_voxel, 1e-3f), 0.002f, 0.10f);
+                : std::clamp(
+                      auto_texel_factor *
+                          std::max((texel_voxel > 0.0f) ? texel_voxel : resolved_voxel, 1e-3f),
+                      0.002f,
+                      0.10f);
 
         // Compute each HLOD node's height above its deepest leaf (0 = leaf, +1 per parent level)
         // so coarser LOD nodes double texel size per level like standard Smart3D MIP pyramids.
@@ -1684,6 +1774,10 @@ namespace geosun::splat::mesh {
         node_page_offsets.reserve(tree.nodes.size());
         std::size_t total_pages = 0u;
         std::uint64_t estimated_bytes = 0u;
+        std::size_t charts_downscaled = 0u;
+        std::size_t chart_count = 0u;
+        double worst_chart_scale = 1.0;
+        int largest_chart_px = 0;
 
         for (std::size_t ni = 0; ni < unwrap_results.size(); ++ni) {
             if (!unwrap_results[ni]) {
@@ -1697,6 +1791,14 @@ namespace geosun::splat::mesh {
                 estimated_bytes += std::max<std::uint64_t>(kMinEstimatedPageBytes, (px * px * 3u) / 4u);
             }
             total_pages += unwrap_results[ni]->page_sizes.size();
+            charts_downscaled += unwrap_results[ni]->charts_downscaled;
+            chart_count += unwrap_results[ni]->chart_count;
+            worst_chart_scale = std::min(worst_chart_scale, unwrap_results[ni]->worst_chart_scale);
+            largest_chart_px = std::max(largest_chart_px, unwrap_results[ni]->largest_chart_px);
+            if (!tree.nodes[ni].children.empty()) {
+                tree.nodes[ni].switch_px = texel_matched_switch_pixels(
+                    unwrap_results[ni]->page_sizes, settings.lod_switch_pixels);
+            }
             unwrapped_ok.push_back(std::move(*unwrap_results[ni]));
             // Release pre-unwrap node geometry now that unwrapped_ok owns the baked input mesh.
             tree.nodes[ni].mesh = TriangleMesh{};
@@ -1707,6 +1809,22 @@ namespace geosun::splat::mesh {
         }
         LOG_INFO("Mesh: UV unwrapped {} HLOD nodes -> {} atlas pages (texel {:.4f} m) in {:.2f}s",
                  tree.nodes.size(), total_pages, effective_texel_size, elapsed_s(t_uv));
+        if (charts_downscaled > 0u) {
+            LOG_WARN("Mesh: texture size cap {} px shrank {} of {} charts (worst {:.2f}x, largest "
+                     "chart {} px) because a chart cannot span pages; that detail is limited by the "
+                     "page cap, not by the texel size",
+                     settings.texture_size,
+                     charts_downscaled,
+                     chart_count,
+                     worst_chart_scale,
+                     largest_chart_px);
+        } else {
+            LOG_INFO("Mesh: texture size cap {} px shrank no charts ({} charts, largest {} px), so "
+                     "texture detail is identical to any larger cap",
+                     settings.texture_size,
+                     chart_count,
+                     largest_chart_px);
+        }
 
         {
             std::error_code ec;

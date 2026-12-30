@@ -940,28 +940,32 @@ namespace {
         EXPECT_TRUE(plod.has_inline_range);
         EXPECT_FLOAT_EQ(plod.inline_range_min, 0.0f);
         EXPECT_FLOAT_EQ(plod.inline_range_max, 640.0f);
-        ASSERT_EQ(plod.external_children.size(), 2u);
+        // Exactly ONE external child (the level aggregate): streaming a single file per PagedLOD
+        // keeps the parent on screen until the whole level is resident.
+        ASSERT_EQ(plod.external_children.size(), 1u);
         EXPECT_FLOAT_EQ(plod.external_children[0].range_min, 640.0f);
+        // The root quad lives under the same MatrixTransform as this PagedLOD, so it is the
+        // per-child stand-in drawn while the aggregate file pages in.
+        EXPECT_EQ(plod.inline_batch_first, 0u);
+        ASSERT_EQ(plod.inline_batch_count, 1u);
+        // PagedLOD children are streamed with the parent's accumulated world transform; OSG
+        // composes transforms across files, so each child geometry must land at its absolute
+        // world origin rather than at the file-local translation.
+        const auto level_tile =
+            mesh::read_osgb_tile(plod.external_children[0].file_path, plod.world_transform);
+        ASSERT_TRUE(level_tile.has_value()) << level_tile.error();
+        EXPECT_EQ(level_tile->osg_version, 91u);
+        EXPECT_TRUE(level_tile->paged_lods.empty());
+        ASSERT_EQ(level_tile->batches.size(), 2u);
         const glm::dvec3 child_origins[2] = {
             root_origin + glm::dvec3(-5.0, 0.0, 0.0),
             root_origin + glm::dvec3(5.0, 0.0, 0.0),
         };
-        for (std::size_t ci = 0u; ci < plod.external_children.size(); ++ci) {
-            // PagedLOD children are streamed with the parent's accumulated world transform;
-            // OSG composes transforms across files, so the leaf geometry must land at its
-            // absolute world origin rather than at the file-local translation.
-            const auto child_tile =
-                mesh::read_osgb_tile(plod.external_children[ci].file_path, plod.world_transform);
-            ASSERT_TRUE(child_tile.has_value()) << child_tile.error();
-            EXPECT_EQ(child_tile->osg_version, 91u);
-            ASSERT_EQ(child_tile->batches.size(), 1u);
-            EXPECT_TRUE(child_tile->paged_lods.empty());
+        for (std::size_t ci = 0u; ci < level_tile->batches.size(); ++ci) {
             const glm::dvec3& expected = child_origins[ci];
-            EXPECT_DOUBLE_EQ(child_tile->batches[0].local_origin.x, expected.x);
-            EXPECT_DOUBLE_EQ(child_tile->batches[0].local_origin.y, expected.y);
-            EXPECT_DOUBLE_EQ(child_tile->batches[0].local_origin.z, expected.z);
-            EXPECT_NEAR(child_tile->world_aabb_min.x, expected.x - 1.0, 1e-4);
-            EXPECT_NEAR(child_tile->world_aabb_max.x, expected.x + 1.0, 1e-4);
+            EXPECT_DOUBLE_EQ(level_tile->batches[ci].local_origin.x, expected.x);
+            EXPECT_DOUBLE_EQ(level_tile->batches[ci].local_origin.y, expected.y);
+            EXPECT_DOUBLE_EQ(level_tile->batches[ci].local_origin.z, expected.z);
         }
 
         // Verify shared object_id texture deduplication across two drawables in one Geode.
@@ -2445,48 +2449,53 @@ namespace {
         EXPECT_EQ(draws[0].gpu_handle, root0_handle);
         EXPECT_EQ(uploader.upload_count, 1u);
 
-        // 3. Unfreeze and switch with max_uploads_per_frame = 1:
-        //    While only 1 of 2 children is uploaded, parent MUST stay in out_draws (zero holes!).
+        // 3. Unfreeze and switch with max_uploads_per_frame = 1: while the level aggregate is still
+        //    in flight the parent MUST stay in out_draws (zero holes!), and it is replaced by the
+        //    single aggregate tile as soon as that one file is resident.
         settings.lod_freeze = false;
-        bool saw_partial_parent_fallback = false;
-        bool switched_to_children = false;
+        bool saw_parent_fallback = false;
+        bool switched_to_level = false;
         for (int i = 0; i < 200; ++i) {
             streamer.update_and_collect(cam_close, settings, uploader, draws, 1u, 10.0);
-            if (uploader.upload_count == 2u) {
-                ASSERT_EQ(draws.size(), 1u) << "Parent must remain visible while only 1 of 2 children is uploaded";
+            if (uploader.upload_count == 1u) {
+                ASSERT_EQ(draws.size(), 1u) << "Parent must remain visible while the leaf level loads";
                 EXPECT_EQ(draws[0].gpu_handle, root0_handle);
-                saw_partial_parent_fallback = true;
-            } else if (uploader.upload_count == 3u) {
-                ASSERT_EQ(draws.size(), 2u) << "Must switch cleanly to both children once all children are resident";
+                // Only the parent's own batch slice stands in, not the whole tile.
+                EXPECT_EQ(draws[0].first_batch, 0u);
+                EXPECT_EQ(draws[0].batch_count, 1u);
+                saw_parent_fallback = true;
+            } else if (uploader.upload_count == 2u) {
+                ASSERT_EQ(draws.size(), 1u) << "One aggregate file replaces the parent atomically";
                 EXPECT_NE(draws[0].gpu_handle, root0_handle);
-                EXPECT_NE(draws[1].gpu_handle, root0_handle);
                 EXPECT_EQ(draws[0].lod_depth, 1);
-                EXPECT_EQ(draws[1].lod_depth, 1);
-                switched_to_children = true;
+                // Both leaf children arrive in one file, so the level draws as one slice.
+                EXPECT_EQ(draws[0].first_batch, 0u);
+                EXPECT_EQ(draws[0].batch_count, 2u);
+                switched_to_level = true;
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        EXPECT_TRUE(saw_partial_parent_fallback);
-        EXPECT_TRUE(switched_to_children);
-        EXPECT_EQ(streamer.stats().gpu_bytes, 3u * uploader.bytes_per_tile);
+        EXPECT_TRUE(saw_parent_fallback);
+        EXPECT_TRUE(switched_to_level);
+        EXPECT_EQ(streamer.stats().gpu_bytes, 2u * uploader.bytes_per_tile);
 
         // 4. Tight VRAM budget while moving camera away: evict off-screen LRU leaves first, then parent.
         const gui::MeshCameraParams cam_away = make_cam_at(glm::vec3(0.0f, 0.0f, 100.0f));
-        streamer.set_vram_budget(2u * uploader.bytes_per_tile);
+        streamer.set_vram_budget(1u * uploader.bytes_per_tile);
         streamer.update_and_collect(cam_away, settings, uploader, draws, 4u, 10.0);
         EXPECT_TRUE(draws.empty());
-        EXPECT_EQ(streamer.stats().gpu_bytes, 2u * uploader.bytes_per_tile);
-        EXPECT_EQ(uploader.live_bytes(), 2u * uploader.bytes_per_tile);
+        EXPECT_EQ(streamer.stats().gpu_bytes, 1u * uploader.bytes_per_tile);
+        EXPECT_EQ(uploader.live_bytes(), 1u * uploader.bytes_per_tile);
         EXPECT_EQ(uploader.release_count, 1u);
-        // Root 0 must still be resident after only 1 leaf is evicted.
+        // Root 0 must still be resident after only the leaf level is evicted.
         EXPECT_TRUE(uploader.live_handles.contains(root0_handle));
 
         streamer.set_vram_budget(0u);
         streamer.update_and_collect(cam_away, settings, uploader, draws, 4u, 10.0);
         EXPECT_EQ(streamer.stats().gpu_bytes, 0u);
         EXPECT_EQ(uploader.live_handles.size(), 0u);
-        EXPECT_EQ(uploader.release_count, 3u);
+        EXPECT_EQ(uploader.release_count, 2u);
 
         // Moving back with adequate budget re-streams cleanly.
         streamer.set_vram_budget(64u * 1024u * 1024u);

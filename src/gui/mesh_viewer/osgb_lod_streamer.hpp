@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -33,9 +34,15 @@ namespace geosun::splat::gui {
         virtual void release_tile(GpuTileHandle handle) = 0;
     };
 
+    // `batch_count == kAllBatchIndices` draws every batch of the tile; otherwise the item draws
+    // the `[first_batch, first_batch + batch_count)` slice of that tile's GPU batches.
+    inline constexpr std::size_t kAllBatchIndices = std::numeric_limits<std::size_t>::max();
+
     struct OsgbDrawItem {
         GpuTileHandle gpu_handle = 0;
         int lod_depth = 0;
+        std::size_t first_batch = 0;
+        std::size_t batch_count = kAllBatchIndices;
     };
 
     struct OsgbStreamStats {
@@ -88,6 +95,11 @@ namespace geosun::splat::gui {
             Failed = 5,
         };
 
+        struct BatchRange {
+            std::uint32_t first = 0;
+            std::uint32_t count = 0;
+        };
+
         struct ChildEdge {
             NodeId node_id = 0;
             float range_min = 0.0f;
@@ -103,6 +115,9 @@ namespace geosun::splat::gui {
             bool has_inline_range = false;
             float inline_range_min = 0.0f;
             float inline_range_max = 0.0f;
+            // Coarse stand-in owned by the same MatrixTransform as this PagedLOD: drawn only while
+            // the external child is not resident, so each sub-tile switches independently.
+            BatchRange inline_batches;
             std::vector<ChildEdge> children;
         };
 
@@ -137,6 +152,9 @@ namespace geosun::splat::gui {
             glm::dvec3 world_aabb_max{0.0};
 
             std::vector<PagedLodGroup> paged_lods;
+            // Tile batches not claimed by any PagedLOD's inline slice (leaf children geometry);
+            // always drawn once the node is resident.
+            std::vector<BatchRange> always_batches;
         };
 
         struct WorkJob {
@@ -170,6 +188,8 @@ namespace geosun::splat::gui {
             NodeId node_id = 0;
             GpuTileHandle gpu_handle = 0;
             int lod_depth = 0;
+            std::size_t first_batch = 0;
+            std::size_t batch_count = kAllBatchIndices;
         };
 
         struct EvictCandidate {
@@ -200,11 +220,11 @@ namespace geosun::splat::gui {
             bool has_bounds,
             const glm::dvec3& aabb_min,
             const glm::dvec3& aabb_max,
-            const std::vector<mesh::OsgbPagedLodInfo>& paged_lods);
+            const std::vector<mesh::OsgbPagedLodInfo>& paged_lods,
+            std::size_t batch_count);
         bool traverse_node(
             NodeId id,
             int lod_depth,
-            bool allow_partial_children,
             const FrustumPlanes& frustum,
             const MeshCameraParams& cam,
             const MeshRenderSettings& settings,

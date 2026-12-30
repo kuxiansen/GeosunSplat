@@ -19,6 +19,13 @@ namespace geosun::splat::mesh {
         // Square pixel resolution of each atlas page; output UVs are normalized to [0, 1] by this size.
         std::vector<int> page_sizes;
         std::size_t dropped_degenerate_faces = 0;
+        // Charts that could not be split below the page content limit and were therefore scaled
+        // down as a whole (a chart cannot span pages). Non-zero means the page cap, not the texel
+        // size, decided how much texture detail those charts got.
+        std::size_t charts_downscaled = 0;
+        std::size_t chart_count = 0;
+        double worst_chart_scale = 1.0; // smallest applied scale over downscaled charts
+        int largest_chart_px = 0;       // largest chart side before the page cap, in pixels
     };
 
     struct UnwrapBatchItem {

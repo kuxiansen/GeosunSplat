@@ -334,7 +334,10 @@ namespace geosun::splat::mesh {
                 write_pod(kGlLinear); // MAG_FILTER
                 write_pod(kMaxAnisotropy);
                 write_bool(true);  // UseHardwareMipMapGeneration
-                write_bool(false); // UnRefImageDataAfterApply
+                // Release the decoded CPU-side image once the texture reaches the GPU. Serialized
+                // STORE_INLINE pages otherwise keep a full RGBA copy per page resident alongside the
+                // GPU copy and its mip chain, which triples the footprint of every loaded page.
+                write_bool(true);  // UnRefImageDataAfterApply
                 write_bool(false); // ClientStorageHint
                 write_bool(true);  // ResizeNonPowerOfTwoHint
                 const double border_color[4] = {0.0, 0.0, 0.0, 0.0};
@@ -818,23 +821,86 @@ namespace geosun::splat::mesh {
             return parent_of;
         }
 
-        [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_hlod_node(
-            const HlodTree& tree,
-            const int node_idx,
-            const std::vector<int>& parent_of,
+        // Two file kinds keep the scene graph chain-shaped, mirroring Smart3D's per-tile LOD chain:
+        // - `"<id>_C1.osgb"` (child aggregate): osg::Group -> one MatrixTransform per child holding
+        //   that child's inline Geode (leaf) or the same body shape (non-leaf). Inlining the whole
+        //   level in ONE file is what keeps OSG's PagedLOD fallback meaningful: the parent geometry
+        //   stays on screen until that single file is resident, so no sibling sub-tile can stay
+        //   blank after some other sibling has already loaded (the multi-child layout did exactly
+        //   that: osg::PagedLOD draws `_children[numChildren-1]` and drops child 0 as soon as the
+        //   first external child arrives).
+        // - node body (Group -> MatrixTransform -> PagedLOD{[0,switch_px) -> inline Geode,
+        //   [switch_px, FLT_MAX) -> child aggregate}) is only written for reference roots
+        //   (macro roots and pyramid roots); every other node's geometry lives in its parent's
+        //   aggregate file.
+        [[nodiscard]] std::string node_children_file_name(const std::string& node_id) {
+            return node_id + "_C1.osgb";
+        }
+
+        // osg::PagedLOD head for a node that owns exactly one external child (its aggregate file).
+        void write_single_child_pagedlod_head(
+            OsgV91Writer& w,
+            const HlodNode& node,
+            const std::string_view children_file) {
+            w.write_object_header("osg::PagedLOD", w.alloc_object_id());
+            w.write_object_fields();
+            w.write_node_fields();
+            // osg::LOD
+            w.write_pod(kCenterModeUserDefined);
+            w.write_bool(true); // UserCenter
+            const glm::dvec3 local_center = node.sphere_center - node.local_origin;
+            w.write_pod(local_center.x);
+            w.write_pod(local_center.y);
+            w.write_pod(local_center.z);
+            w.write_pod(node.sphere_radius);
+            w.write_pod(kRangeModePixelSizeOnScreen);
+            w.write_bool(true); // RangeList
+            w.write_pod(std::uint32_t{2});
+            w.write_pod(0.0f);
+            w.write_pod(node.switch_px);
+            w.write_pod(node.switch_px);
+            w.write_pod(std::numeric_limits<float>::max());
+            // osg::PagedLOD (no osg::Group, no FrameNumberOfLastTraversal at v91 >= 70)
+            w.write_bool(true);            // DatabasePath UserSerializer always checked true
+            w.write_bool(false);           // empty DatabasePath -> relative to current file directory
+            w.write_pod(std::uint32_t{1}); // NumChildrenThatCannotBeExpired = 1 (protect inline child 0)
+            w.write_bool(false);           // DisableExternalChildrenPaging
+            w.write_bool(true);            // RangeDataList
+            w.write_pod(std::uint32_t{2});
+            w.write_string({}); // child 0 is inline
+            w.write_string(children_file);
+            w.write_pod(std::uint32_t{2}); // PriorityList
+            for (std::uint32_t i = 0; i < 2u; ++i) {
+                w.write_pod(0.0f);
+                w.write_pod(1.0f);
+            }
+            // Inline Children: only the coarse child 0.
+            w.write_bool(true);
+            w.write_pod(std::uint32_t{1});
+        }
+
+        // Writes the node's own drawable: an inline Geode for leaves, the PagedLOD wrapper plus the
+        // same inline Geode for non-leaves.
+        [[nodiscard]] std::expected<void, std::string> write_node_drawable(
+            OsgV91Writer& w,
+            const HlodNode& node,
             const std::size_t node_page_offset,
             const PageStore& page_store) {
-            const HlodNode& node = tree.nodes[static_cast<std::size_t>(node_idx)];
-            const int parent_idx = parent_of[static_cast<std::size_t>(node_idx)];
-            const glm::dvec3 parent_origin =
-                parent_idx >= 0 ? tree.nodes[static_cast<std::size_t>(parent_idx)].local_origin
-                                : glm::dvec3(0.0);
-            const glm::dvec3 node_relative_origin = node.local_origin - parent_origin;
             auto groups_res = build_node_geometries(node);
             if (!groups_res) {
                 return std::unexpected(groups_res.error());
             }
+            if (!node.children.empty()) {
+                write_single_child_pagedlod_head(w, node, node_children_file_name(node.id));
+            }
+            return write_geode(w, node, node_page_offset, page_store, *groups_res);
+        }
 
+        [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_node_body(
+            const HlodNode& node,
+            const glm::dvec3& node_relative_origin,
+            const std::size_t node_page_offset,
+            const PageStore& page_store) {
             OsgV91Writer w;
             // osg::Group
             w.write_object_header("osg::Group", w.alloc_object_id());
@@ -850,62 +916,53 @@ namespace geosun::splat::mesh {
             w.write_bool(true);
             w.write_pod(std::uint32_t{1});
 
-            if (node.children.empty()) {
-                // Leaf node: omit degenerate PagedLOD wrapper (Group -> MatrixTransform -> Geode).
-                if (auto gr = write_geode(w, node, node_page_offset, page_store, *groups_res); !gr) {
-                    return std::unexpected(gr.error());
-                }
-            } else {
-                // Non-leaf node: Group -> MatrixTransform -> PagedLOD (inline Geode child 0 + external children).
-                w.write_object_header("osg::PagedLOD", w.alloc_object_id());
-                w.write_object_fields();
-                w.write_node_fields();
-                // osg::LOD
-                w.write_pod(kCenterModeUserDefined);
-                w.write_bool(true); // UserCenter
-                const glm::dvec3 local_center = node.sphere_center - node.local_origin;
-                w.write_pod(local_center.x);
-                w.write_pod(local_center.y);
-                w.write_pod(local_center.z);
-                w.write_pod(node.sphere_radius);
-                w.write_pod(kRangeModePixelSizeOnScreen);
-                w.write_bool(true); // RangeList
-                const std::uint32_t num_ranges = static_cast<std::uint32_t>(1u + node.children.size());
-                w.write_pod(num_ranges);
-                w.write_pod(0.0f);
-                w.write_pod(node.switch_px);
-                for (std::size_t ci = 0; ci < node.children.size(); ++ci) {
-                    w.write_pod(node.switch_px);
-                    w.write_pod(std::numeric_limits<float>::max());
-                }
-                // osg::PagedLOD (no osg::Group, no FrameNumberOfLastTraversal at v91 >= 70)
-                w.write_bool(true);  // DatabasePath UserSerializer always checked true
-                w.write_bool(false); // empty DatabasePath -> relative to current file directory
-                w.write_pod(std::uint32_t{1}); // NumChildrenThatCannotBeExpired = 1 (protect inline child 0)
-                w.write_bool(false);           // DisableExternalChildrenPaging
-                w.write_bool(true);            // RangeDataList
-                w.write_pod(num_ranges);
-                w.write_string({}); // child 0 is inline
-                for (const int child_idx : node.children) {
-                    const HlodNode& child = tree.nodes[static_cast<std::size_t>(child_idx)];
-                    w.write_string(child.id + ".osgb");
-                }
-                w.write_pod(num_ranges); // PriorityList
-                for (std::uint32_t i = 0; i < num_ranges; ++i) {
-                    w.write_pod(0.0f);
-                    w.write_pod(1.0f);
-                }
-                // Inline Children: child 0 Geode.
-                w.write_bool(true);
-                w.write_pod(std::uint32_t{1});
-                if (auto gr = write_geode(w, node, node_page_offset, page_store, *groups_res); !gr) {
-                    return std::unexpected(gr.error());
-                }
+            if (auto dr = write_node_drawable(w, node, node_page_offset, page_store); !dr) {
+                return std::unexpected(dr.error());
             }
 
-            // Transform::ReferenceFrame and MatrixTransform::Matrix follow Group::Children.
+            // Transform::ReferenceFrame and MatrixTransform::Matrix follow Group::Children. They are
+            // always the trailing bytes so `finalize_deferred_macro_roots` can patch them in place.
             w.write_pod(kReferenceFrameRelative);
             w.write_translation_matrix(node_relative_origin);
+            return std::vector<std::uint8_t>(w.buffer());
+        }
+
+        [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string> serialize_children_file(
+            const HlodTree& tree,
+            const std::size_t parent_idx,
+            const std::vector<std::size_t>& page_offsets,
+            const PageStore& page_store) {
+            const HlodNode& parent = tree.nodes[parent_idx];
+            if (parent.children.empty()) {
+                return std::unexpected(std::format(
+                    "HLOD node '{}' has no children to aggregate", parent.id));
+            }
+            OsgV91Writer w;
+            // osg::Group
+            w.write_object_header("osg::Group", w.alloc_object_id());
+            w.write_object_fields();
+            w.write_node_fields();
+            w.write_bool(true);
+            w.write_pod(static_cast<std::uint32_t>(parent.children.size()));
+
+            for (const int child_idx : parent.children) {
+                const auto child_u = static_cast<std::size_t>(child_idx);
+                const HlodNode& child = tree.nodes[child_u];
+
+                // osg::MatrixTransform
+                w.write_object_header("osg::MatrixTransform", w.alloc_object_id());
+                w.write_object_fields();
+                w.write_node_fields();
+                w.write_bool(true);
+                w.write_pod(std::uint32_t{1});
+
+                if (auto dr = write_node_drawable(w, child, page_offsets[child_u], page_store); !dr) {
+                    return std::unexpected(dr.error());
+                }
+
+                w.write_pod(kReferenceFrameRelative);
+                w.write_translation_matrix(child.local_origin - parent.local_origin);
+            }
             return std::vector<std::uint8_t>(w.buffer());
         }
 
@@ -1237,6 +1294,14 @@ namespace geosun::splat::mesh {
         std::string first_error;
         std::mutex progress_mutex;
 
+        auto record_failure = [&](std::string message) {
+            std::lock_guard<std::mutex> lk(err_mutex);
+            if (first_error.empty()) {
+                first_error = std::move(message);
+            }
+            failed.store(true, std::memory_order_release);
+        };
+
         tbb::parallel_for(
             tbb::blocked_range<std::size_t>(0u, total_nodes, 1u),
             [&](const tbb::blocked_range<std::size_t>& range) {
@@ -1245,38 +1310,45 @@ namespace geosun::splat::mesh {
                         return;
                     }
                     if (stop.stop_requested()) {
-                        std::lock_guard<std::mutex> lk(err_mutex);
-                        if (first_error.empty()) {
-                            first_error = "OSGB export cancelled";
-                        }
-                        failed.store(true, std::memory_order_release);
+                        record_failure("OSGB export cancelled");
                         return;
                     }
                     const int node_idx = plan.reachable_nodes[i];
                     const auto node_u = static_cast<std::size_t>(node_idx);
                     const HlodNode& node = tree.nodes[node_u];
+                    const std::filesystem::path node_dir =
+                        pending_data / core::utf8_to_path(plan.node_macro_dir[node_u]);
 
-                    auto bytes_res = serialize_hlod_node(
-                        tree, node_idx, parent_of, plan.page_offsets[node_u], page_store);
-                    if (!bytes_res) {
-                        std::lock_guard<std::mutex> lk(err_mutex);
-                        if (first_error.empty()) {
-                            first_error = bytes_res.error();
+                    // Node bodies exist only for reference roots (parent index < 0); every other
+                    // node's geometry is inlined in its parent's aggregate file.
+                    if (parent_of[node_u] < 0) {
+                        auto bytes_res = serialize_node_body(
+                            node, node.local_origin, plan.page_offsets[node_u], page_store);
+                        if (!bytes_res) {
+                            record_failure(bytes_res.error());
+                            return;
                         }
-                        failed.store(true, std::memory_order_release);
-                        return;
+                        const std::filesystem::path node_path =
+                            node_dir / core::utf8_to_path(node.id + ".osgb");
+                        if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
+                            record_failure(wr.error());
+                            return;
+                        }
                     }
 
-                    const std::filesystem::path node_path =
-                        pending_data / core::utf8_to_path(plan.node_macro_dir[node_u]) /
-                        core::utf8_to_path(node.id + ".osgb");
-                    if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
-                        std::lock_guard<std::mutex> lk(err_mutex);
-                        if (first_error.empty()) {
-                            first_error = wr.error();
+                    if (!node.children.empty()) {
+                        auto agg_res =
+                            serialize_children_file(tree, node_u, plan.page_offsets, page_store);
+                        if (!agg_res) {
+                            record_failure(agg_res.error());
+                            return;
                         }
-                        failed.store(true, std::memory_order_release);
-                        return;
+                        const std::filesystem::path agg_path =
+                            node_dir / core::utf8_to_path(node_children_file_name(node.id));
+                        if (auto wr = write_gzip_osgb_file(agg_path, *agg_res); !wr) {
+                            record_failure(wr.error());
+                            return;
+                        }
                     }
 
                     const std::size_t done = written_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1846,6 +1918,14 @@ namespace geosun::splat::mesh {
         std::string first_error;
         const std::vector<int> parent_of = build_parent_indices(tile_tree);
 
+        auto record_failure = [&](std::string message) {
+            std::lock_guard<std::mutex> lk(err_mutex);
+            if (first_error.empty()) {
+                first_error = std::move(message);
+            }
+            failed.store(true, std::memory_order_release);
+        };
+
         tbb::parallel_for(
             tbb::blocked_range<std::size_t>(0u, plan.reachable_nodes.size(), 1u),
             [&](const tbb::blocked_range<std::size_t>& range) {
@@ -1854,76 +1934,78 @@ namespace geosun::splat::mesh {
                         return;
                     }
                     if (stop.stop_requested()) {
-                        std::lock_guard<std::mutex> lk(err_mutex);
-                        if (first_error.empty()) {
-                            first_error = "OSGB export cancelled";
-                        }
-                        failed.store(true, std::memory_order_release);
+                        record_failure("OSGB export cancelled");
                         return;
                     }
                     const int node_idx = plan.reachable_nodes[i];
                     const auto node_u = static_cast<std::size_t>(node_idx);
                     const HlodNode& node = tile_tree.nodes[node_u];
+                    const std::filesystem::path node_dir =
+                        pending_data_ / core::utf8_to_path(plan.node_macro_dir[node_u]);
+                    const bool is_reference_root = parent_of[node_u] < 0;
 
-                    auto bytes_res = serialize_hlod_node(
-                        tile_tree, node_idx, parent_of, plan.page_offsets[node_u], page_store);
-                    if (!bytes_res) {
-                        std::lock_guard<std::mutex> lk(err_mutex);
-                        if (first_error.empty()) {
-                            first_error = bytes_res.error();
+                    // Node bodies exist only for reference roots (the macro-tile root here); every
+                    // other node's geometry is inlined in its parent's aggregate file.
+                    if (is_reference_root) {
+                        auto bytes_res = serialize_node_body(
+                            node, node.local_origin, plan.page_offsets[node_u], page_store);
+                        if (!bytes_res) {
+                            record_failure(bytes_res.error());
+                            return;
                         }
-                        failed.store(true, std::memory_order_release);
-                        return;
+                        const std::filesystem::path node_path =
+                            node_dir / core::utf8_to_path(node.id + ".osgb");
+                        const bool is_deferred_root = defer_root_transform &&
+                            !tile_tree.macro_roots.empty() &&
+                            tile_tree.macro_roots.front() == node_idx;
+                        if (is_deferred_root) {
+                            // Keep the uncompressed stream so `finalize_deferred_macro_roots` can
+                            // rewrite the trailing MatrixTransform once the pyramid parent origin
+                            // is known.
+                            std::filesystem::path raw_path = node_path;
+                            raw_path += ".raw";
+                            std::ofstream raw_out;
+                            if (!core::open_file_for_write(
+                                    raw_path, std::ios::binary | std::ios::trunc, raw_out) ||
+                                !raw_out) {
+                                record_failure(std::format(
+                                    "Failed to open deferred macro root '{}'",
+                                    core::path_to_utf8(raw_path)));
+                                return;
+                            }
+                            raw_out.write(reinterpret_cast<const char*>(bytes_res->data()),
+                                          static_cast<std::streamsize>(bytes_res->size()));
+                            if (!raw_out) {
+                                record_failure(std::format(
+                                    "Failed to write deferred macro root '{}'",
+                                    core::path_to_utf8(raw_path)));
+                                return;
+                            }
+                            raw_out.close();
+                            {
+                                std::lock_guard<std::mutex> lk(err_mutex);
+                                deferred_roots_.push_back(
+                                    DeferredRootFile{node.id, raw_path, node_path, node.local_origin});
+                            }
+                        } else if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
+                            record_failure(wr.error());
+                            return;
+                        }
                     }
 
-                    const std::filesystem::path node_path =
-                        pending_data_ / core::utf8_to_path(plan.node_macro_dir[node_u]) /
-                        core::utf8_to_path(node.id + ".osgb");
-                    const bool is_deferred_root = defer_root_transform &&
-                        !tile_tree.macro_roots.empty() &&
-                        tile_tree.macro_roots.front() == node_idx;
-                    if (is_deferred_root) {
-                        // Keep the uncompressed stream so `finalize_deferred_macro_roots` can rewrite
-                        // the trailing MatrixTransform once the pyramid parent origin is known.
-                        std::filesystem::path raw_path = node_path;
-                        raw_path += ".raw";
-                        std::ofstream raw_out;
-                        if (!core::open_file_for_write(raw_path, std::ios::binary | std::ios::trunc, raw_out) ||
-                            !raw_out) {
-                            std::lock_guard<std::mutex> lk(err_mutex);
-                            if (first_error.empty()) {
-                                first_error = std::format(
-                                    "Failed to open deferred macro root '{}'",
-                                    core::path_to_utf8(raw_path));
-                            }
-                            failed.store(true, std::memory_order_release);
+                    if (!node.children.empty()) {
+                        auto agg_res = serialize_children_file(
+                            tile_tree, node_u, plan.page_offsets, page_store);
+                        if (!agg_res) {
+                            record_failure(agg_res.error());
                             return;
                         }
-                        raw_out.write(reinterpret_cast<const char*>(bytes_res->data()),
-                                      static_cast<std::streamsize>(bytes_res->size()));
-                        if (!raw_out) {
-                            std::lock_guard<std::mutex> lk(err_mutex);
-                            if (first_error.empty()) {
-                                first_error = std::format(
-                                    "Failed to write deferred macro root '{}'",
-                                    core::path_to_utf8(raw_path));
-                            }
-                            failed.store(true, std::memory_order_release);
+                        const std::filesystem::path agg_path =
+                            node_dir / core::utf8_to_path(node_children_file_name(node.id));
+                        if (auto wr = write_gzip_osgb_file(agg_path, *agg_res); !wr) {
+                            record_failure(wr.error());
                             return;
                         }
-                        raw_out.close();
-                        {
-                            std::lock_guard<std::mutex> lk(err_mutex);
-                            deferred_roots_.push_back(
-                                DeferredRootFile{node.id, raw_path, node_path, node.local_origin});
-                        }
-                    } else if (auto wr = write_gzip_osgb_file(node_path, *bytes_res); !wr) {
-                        std::lock_guard<std::mutex> lk(err_mutex);
-                        if (first_error.empty()) {
-                            first_error = wr.error();
-                        }
-                        failed.store(true, std::memory_order_release);
-                        return;
                     }
                 }
             });

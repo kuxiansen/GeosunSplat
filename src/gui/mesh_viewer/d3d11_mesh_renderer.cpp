@@ -1007,6 +1007,9 @@ float4 PSWire(VSOut input) : SV_TARGET {
         for (std::size_t bi = 0u; bi < tile.batches.size(); ++bi) {
             const mesh::OsgbDrawBatch& src = tile.batches[bi];
             if (src.positions.empty() || src.indices.empty()) {
+                // Keep GPU batch indices aligned with the parsed tile: the streamer addresses
+                // individual sub-tile slices by batch index.
+                gpu_tile.batches.emplace_back();
                 continue;
             }
             if ((src.indices.size() % 3u) != 0u) {
@@ -1185,7 +1188,13 @@ float4 PSWire(VSOut input) : SV_TARGET {
                     continue;
                 }
                 const GpuTile& tile = it->second;
-                for (const GpuBatch& batch : tile.batches) {
+                const std::size_t first = std::min(item.first_batch, tile.batches.size());
+                const std::size_t remaining = tile.batches.size() - first;
+                const std::size_t count = (item.batch_count == kAllBatchIndices)
+                                              ? remaining
+                                              : std::min(item.batch_count, remaining);
+                for (std::size_t bi = first; bi < first + count; ++bi) {
+                    const GpuBatch& batch = tile.batches[bi];
                     if (!batch.vb || !batch.ib || batch.index_count == 0u) {
                         continue;
                     }

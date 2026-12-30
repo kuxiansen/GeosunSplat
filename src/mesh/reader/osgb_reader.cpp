@@ -1044,6 +1044,9 @@ namespace geosun::splat::mesh {
             std::vector<CachedBatchRef> batch_refs;
             std::vector<OsgbPagedLodInfo> paged_lods;
             std::vector<bool> plod_is_absolute;
+            // Tile batch index that `batch_refs.front()` was emitted at, so replayed instances can
+            // rebase `OsgbPagedLodInfo::inline_batch_first` onto their own batch slice.
+            std::uint32_t batch_base = 0;
         };
 
         struct CachedGenericSkipped {};
@@ -2983,10 +2986,29 @@ namespace geosun::splat::mesh {
                 return {};
             }
 
+            // The MatrixTransform that owns a PagedLOD also owns that node's inline coarse
+            // geometry (its Geode child). OSG keeps that sibling node on screen until the paged
+            // file arrives, so record the tile batch slice a viewer must draw as the fallback.
+            void mark_inline_batches(const std::size_t batch_start, const std::size_t plod_start) {
+                if (tile_.batches.size() <= batch_start || plod_start >= tile_.paged_lods.size()) {
+                    return;
+                }
+                const auto first = static_cast<std::uint32_t>(batch_start);
+                const auto count = static_cast<std::uint32_t>(tile_.batches.size() - batch_start);
+                for (std::size_t pi = plod_start; pi < tile_.paged_lods.size(); ++pi) {
+                    if (tile_.paged_lods[pi].inline_batch_count != 0u) {
+                        continue; // innermost MatrixTransform already claimed this slice
+                    }
+                    tile_.paged_lods[pi].inline_batch_first = first;
+                    tile_.paged_lods[pi].inline_batch_count = count;
+                }
+            }
+
             [[nodiscard]] CachedNodeSubtree snapshot_subtree(
                 const std::size_t batch_start,
                 const std::size_t plod_start) const {
                 CachedNodeSubtree sub;
+                sub.batch_base = static_cast<std::uint32_t>(batch_start);
                 const std::size_t n_batches = tile_.batches.size() - batch_start;
                 sub.batch_refs.reserve(n_batches);
                 for (std::size_t bi = batch_start; bi < tile_.batches.size(); ++bi) {
@@ -3033,9 +3055,27 @@ namespace geosun::splat::mesh {
 
                 if (!sub.paged_lods.empty()) {
                     const std::size_t plod_start = tile_.paged_lods.size();
+                    const std::size_t replay_batch_base = tile_.batches.size() - sub.batch_refs.size();
                     tile_.paged_lods.insert(tile_.paged_lods.end(), sub.paged_lods.begin(), sub.paged_lods.end());
                     plod_is_absolute_.insert(
                         plod_is_absolute_.end(), sub.plod_is_absolute.begin(), sub.plod_is_absolute.end());
+                    for (std::size_t pi = plod_start; pi < tile_.paged_lods.size(); ++pi) {
+                        auto& plod = tile_.paged_lods[pi];
+                        if (plod.inline_batch_count == 0u) {
+                            continue;
+                        }
+                        const std::int64_t rebased =
+                            static_cast<std::int64_t>(plod.inline_batch_first) -
+                            static_cast<std::int64_t>(sub.batch_base) +
+                            static_cast<std::int64_t>(replay_batch_base);
+                        if (rebased < 0 ||
+                            static_cast<std::size_t>(rebased) + plod.inline_batch_count > tile_.batches.size()) {
+                            plod.inline_batch_first = 0u;
+                            plod.inline_batch_count = 0u;
+                            continue;
+                        }
+                        plod.inline_batch_first = static_cast<std::uint32_t>(rebased);
+                    }
                     return apply_transform_to_range(tile_.batches.size(), plod_start, parent_world, false);
                 }
                 return {};
@@ -3185,8 +3225,11 @@ namespace geosun::splat::mesh {
                     }
                     finish_object_parse(id, snapshot_subtree(batch_start, plod_start));
                     if (!is_abs) {
-                        return apply_transform_to_range(batch_start, plod_start, parent_world, false);
+                        if (auto pr = apply_transform_to_range(batch_start, plod_start, parent_world, false); !pr) {
+                            return pr;
+                        }
                     }
+                    mark_inline_batches(batch_start, plod_start);
                     return {};
                 }
 

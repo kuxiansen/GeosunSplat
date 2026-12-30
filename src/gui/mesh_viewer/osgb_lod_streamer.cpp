@@ -449,7 +449,8 @@ namespace geosun::splat::gui {
         const bool has_bounds,
         const glm::dvec3& aabb_min,
         const glm::dvec3& aabb_max,
-        const std::vector<mesh::OsgbPagedLodInfo>& paged_lods) {
+        const std::vector<mesh::OsgbPagedLodInfo>& paged_lods,
+        const std::size_t batch_count) {
         {
             Node& n = nodes_[id];
             if (has_bounds && is_finite_dvec3(aabb_min) && is_finite_dvec3(aabb_max)) {
@@ -473,6 +474,10 @@ namespace geosun::splat::gui {
             grp.has_inline_range = src.has_inline_range;
             grp.inline_range_min = src.inline_range_min;
             grp.inline_range_max = src.inline_range_max;
+            grp.inline_batches = BatchRange{
+                .first = src.inline_batch_first,
+                .count = src.inline_batch_count,
+            };
             grp.children.reserve(src.external_children.size());
 
             for (const mesh::OsgbExternalChild& ext : src.external_children) {
@@ -490,6 +495,37 @@ namespace geosun::splat::gui {
             }
             // Re-fetch `nodes_[id]` after get_or_create_node may have reallocated `nodes_`.
             nodes_[id].paged_lods.push_back(std::move(grp));
+        }
+
+        // Split the tile's batches into per-child inline slices (drawn only while that child pages
+        // in) and the unclaimed remainder (leaf children geometry, always drawn when resident).
+        {
+            std::vector<BatchRange> always;
+            if (batch_count > 0u) {
+                const auto total = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(batch_count, std::numeric_limits<std::uint32_t>::max()));
+                std::uint32_t cursor = 0u;
+                for (PagedLodGroup& grp : nodes_[id].paged_lods) {
+                    BatchRange& r = grp.inline_batches;
+                    if (r.count == 0u) {
+                        continue;
+                    }
+                    if (r.first >= total) {
+                        r.first = 0u;
+                        r.count = 0u;
+                        continue;
+                    }
+                    r.count = std::min(r.count, total - r.first);
+                    if (r.first > cursor) {
+                        always.push_back(BatchRange{.first = cursor, .count = r.first - cursor});
+                    }
+                    cursor = std::max<std::uint32_t>(cursor, r.first + r.count);
+                }
+                if (cursor < total) {
+                    always.push_back(BatchRange{.first = cursor, .count = total - cursor});
+                }
+            }
+            nodes_[id].always_batches = std::move(always);
         }
 
         // Compute a conservative culling sphere idempotently via exact two-sphere enclosing union
@@ -535,7 +571,6 @@ namespace geosun::splat::gui {
     bool OsgbLodStreamer::traverse_node(
         const NodeId id,
         const int lod_depth,
-        const bool allow_partial_children,
         const FrustumPlanes& frustum,
         const MeshCameraParams& cam,
         const MeshRenderSettings& settings,
@@ -582,26 +617,45 @@ namespace geosun::splat::gui {
 
         active_stack[id] = 1u;
 
-        bool any_triggered = false;
-        bool all_children_ready = true;
+        // Paging stays per child: every sub-tile owns the inline slice stored under the same
+        // MatrixTransform as its PagedLOD, and that slice is drawn only while the sub-tile itself
+        // is not resident yet (exactly the node OSG keeps visible until the file arrives).
+        // Aggregating the whole level instead made one slow sub-tile blank out every sibling.
+        std::vector<SavedDraw> always_draws;
+        std::vector<SavedDraw> inline_draws;
         std::vector<SavedDraw> child_draws;
+        bool drew_any = false;
 
         for (std::size_t gi = 0u; gi < n.paged_lods.size(); ++gi) {
             const PagedLodGroup& grp = nodes_[id].paged_lods[gi];
+            const GpuTileHandle gpu_handle = nodes_[id].gpu_handle;
+            const BatchRange inline_range = grp.inline_batches;
+            const auto push_inline = [&]() {
+                if (gpu_handle != 0u && inline_range.count > 0u) {
+                    inline_draws.push_back(SavedDraw{
+                        .node_id = id,
+                        .gpu_handle = gpu_handle,
+                        .lod_depth = lod_depth,
+                        .first_batch = inline_range.first,
+                        .batch_count = inline_range.count,
+                    });
+                    drew_any = true;
+                }
+            };
+
             if (grp.children.empty()) {
+                push_inline();
                 continue;
             }
-            const bool use_grp_sphere = grp.has_sphere;
-            const glm::dvec3 sphere_center = use_grp_sphere ? grp.world_center : nodes_[id].world_center;
-            const double sphere_radius = use_grp_sphere ? grp.world_radius : nodes_[id].world_radius;
-            const bool have_sphere = use_grp_sphere || nodes_[id].has_sphere;
 
+            const glm::dvec3 sphere_center = grp.has_sphere ? grp.world_center : nodes_[id].world_center;
+            const double sphere_radius = grp.has_sphere ? grp.world_radius : nodes_[id].world_radius;
+            const bool have_sphere = grp.has_sphere || nodes_[id].has_sphere;
             if (have_sphere && !sphere_in_frustum(frustum, cam, sphere_center, sphere_radius)) {
-                continue;
+                continue; // group is off-screen, so neither its child nor its stand-in is visible
             }
 
-            // Copy child list locally in case recursive traversal grows `nodes_` (it won't during traverse,
-            // since metadata is only modified on upload, but keeping a local copy is trivial & safe).
+            bool need_inline = false;
             const std::size_t child_count = grp.children.size();
             for (std::size_t ci = 0u; ci < child_count; ++ci) {
                 const ChildEdge edge = nodes_[id].paged_lods[gi].children[ci];
@@ -614,15 +668,13 @@ namespace geosun::splat::gui {
                         edge.range_max,
                         cam,
                         settings.lod_bias)) {
+                    // Sub-tile is far enough that its own inline geometry is the right level.
+                    need_inline = true;
                     continue;
                 }
-                any_triggered = true;
-                const bool child_partial_ok =
-                    allow_partial_children && (nodes_[id].state == NodeState::ResidentEmpty);
-                const bool ready = traverse_node(
+                const bool child_covered = traverse_node(
                     edge.node_id,
                     lod_depth + 1,
-                    child_partial_ok,
                     frustum,
                     cam,
                     settings,
@@ -630,38 +682,40 @@ namespace geosun::splat::gui {
                     child_draws,
                     out_traversed,
                     active_stack);
-                if (!ready) {
-                    all_children_ready = false;
+                if (child_covered) {
+                    drew_any = true;
+                } else {
+                    need_inline = true;
                 }
+            }
+            if (need_inline) {
+                push_inline();
             }
         }
 
         active_stack[id] = 0u;
 
-        Node& cur = nodes_[id];
-        if (cur.state == NodeState::ResidentEmpty) {
-            if (!any_triggered) {
-                return true;
+        // Batches no PagedLOD claims are leaf sub-tile geometry baked into this file; they stay on
+        // screen for as long as the tile itself is resident.
+        const Node& cur = nodes_[id];
+        if (cur.gpu_handle != 0u) {
+            always_draws.reserve(cur.always_batches.size());
+            for (const BatchRange& r : cur.always_batches) {
+                always_draws.push_back(SavedDraw{
+                    .node_id = id,
+                    .gpu_handle = cur.gpu_handle,
+                    .lod_depth = lod_depth,
+                    .first_batch = r.first,
+                    .batch_count = r.count,
+                });
+                drew_any = true;
             }
-            if (all_children_ready || allow_partial_children) {
-                out_draws.insert(out_draws.end(), child_draws.begin(), child_draws.end());
-                return all_children_ready;
-            }
-            return false;
         }
 
-        // ResidentGpu node: switch to children ONLY when all triggered active children are ready.
-        if (any_triggered && all_children_ready) {
-            out_draws.insert(out_draws.end(), child_draws.begin(), child_draws.end());
-            return true;
-        }
-
-        out_draws.push_back(SavedDraw{
-            .node_id = id,
-            .gpu_handle = cur.gpu_handle,
-            .lod_depth = lod_depth,
-        });
-        return true;
+        out_draws.insert(out_draws.end(), always_draws.begin(), always_draws.end());
+        out_draws.insert(out_draws.end(), inline_draws.begin(), inline_draws.end());
+        out_draws.insert(out_draws.end(), child_draws.begin(), child_draws.end());
+        return drew_any;
     }
 
     bool OsgbLodStreamer::evict_lru_if_needed(IGpuTileUploader& uploader) {
@@ -903,7 +957,7 @@ namespace geosun::splat::gui {
                     ready_uploads_.erase(ready_uploads_.begin() + static_cast<std::ptrdiff_t>(idx));
 
                     nodes_[nid].state = NodeState::ResidentEmpty;
-                    apply_decoded_metadata(nid, has_bounds, aabb_min, aabb_max, paged_lods);
+                    apply_decoded_metadata(nid, has_bounds, aabb_min, aabb_max, paged_lods, 0u);
                     state_changed = true;
                     continue;
                 }
@@ -927,6 +981,7 @@ namespace geosun::splat::gui {
                 const glm::dvec3 aabb_max = item.tile.world_aabb_max;
                 std::vector<mesh::OsgbPagedLodInfo> paged_lods = std::move(item.tile.paged_lods);
                 mesh::OsgbParsedTile tile_to_upload = std::move(item.tile);
+                const std::size_t batch_count = tile_to_upload.batches.size();
                 ready_uploads_.erase(ready_uploads_.begin() + static_cast<std::ptrdiff_t>(idx));
 
                 std::size_t out_gpu_bytes = 0u;
@@ -964,7 +1019,7 @@ namespace geosun::splat::gui {
                 uploaded_any = true;
                 state_changed = true;
 
-                apply_decoded_metadata(nid, has_bounds, aabb_min, aabb_max, paged_lods);
+                apply_decoded_metadata(nid, has_bounds, aabb_min, aabb_max, paged_lods, batch_count);
             }
 
             const FrustumPlanes frustum = extract_frustum_planes(cam);
@@ -976,7 +1031,6 @@ namespace geosun::splat::gui {
                 (void)traverse_node(
                     rid,
                     0,
-                    true,
                     frustum,
                     cam,
                     settings,
@@ -1002,7 +1056,9 @@ namespace geosun::splat::gui {
         if (!draws_changed) {
             for (std::size_t i = 0u; i < next_draws.size(); ++i) {
                 if (next_draws[i].gpu_handle != last_draws_[i].gpu_handle ||
-                    next_draws[i].lod_depth != last_draws_[i].lod_depth) {
+                    next_draws[i].lod_depth != last_draws_[i].lod_depth ||
+                    next_draws[i].first_batch != last_draws_[i].first_batch ||
+                    next_draws[i].batch_count != last_draws_[i].batch_count) {
                     draws_changed = true;
                     break;
                 }
@@ -1015,6 +1071,8 @@ namespace geosun::splat::gui {
             out_draws.push_back(OsgbDrawItem{
                 .gpu_handle = d.gpu_handle,
                 .lod_depth = d.lod_depth,
+                .first_batch = d.first_batch,
+                .batch_count = d.batch_count,
             });
         }
 

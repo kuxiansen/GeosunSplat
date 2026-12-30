@@ -69,6 +69,9 @@ namespace geosun::splat::mesh {
         // Quadtree HLOD tiling and two-phase out-of-core tiled streaming.
         float tile_size = 0.0f; // 0 = auto-derive leaf tile edge length (meters)
         std::size_t leaf_target_faces = 45000;
+        // Fallback LOD switch only. The exporter normally derives each node's threshold from its
+        // own atlas side (square root of its total texels) so a node expands exactly when its
+        // texture stops being 1:1 with the screen; this value is used only for nodes with no pages.
         float lod_switch_pixels = 768.0f;
         MeshTiledStreamingMode tiled_streaming = MeshTiledStreamingMode::Auto;
         float macro_tile_size = 0.0f; // 0 = auto-derive (200-250 m aligned to leaf grid)
@@ -87,7 +90,7 @@ namespace geosun::splat::mesh {
         bool texel_allow_coarsen = false;
         float texel_density_budget_ratio = 1.25f; // allowed atlas pixel area multiplier (>= 1)
         bool texel_photo_gradient = true;         // rank refinement candidates by photo edge density
-        int texture_size = 2048;                  // power of 2 in [256, 8192]
+        int texture_size = 1024;                  // power of 2 in [256, 8192]
         int uv_padding = 8;
         int jpeg_quality = 95;
         bool sharpen_textures = true;

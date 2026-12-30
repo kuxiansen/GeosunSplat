@@ -28,10 +28,18 @@ namespace geosun::splat::mesh {
 
     // Writes an HLOD tree as wide-compatible OSG v91 binary `.osgb` files (zlib gzip, attributes=0,
     // double-precision MatrixTransform per tile, zero duplicate JPEGs per file, GL_CLAMP_TO_EDGE,
-    // MaxAnisotropy=4.0, WriteHint=STORE_INLINE, NumChildrenThatCannotBeExpired=1, leaf Geodes
-    // omitting redundant PagedLOD wrappers) and publishes payload-only (`Data/`, `Model.osgb`,
-    // optional `metadata.xml`) via `.osgb.pending/` atomic swap, leaving `<output_dir>/logs/` and
-    // sibling `.ply`/`.sog` files untouched. Returns `<output_dir>/Model.osgb`.
+    // MaxAnisotropy=4.0, WriteHint=STORE_INLINE, NumChildrenThatCannotBeExpired=1) and publishes
+    // payload-only (`Data/`, `Model.osgb`, optional `metadata.xml`) via `.osgb.pending/` atomic swap,
+    // leaving `<output_dir>/logs/` and sibling `.ply`/`.sog` files untouched. Returns
+    // `<output_dir>/Model.osgb`.
+    //
+    // Every `osg::PagedLOD` owns exactly ONE external child (Smart3D-style chain):
+    // - `Data/<macro>/<root>.osgb` (reference roots only): Group -> MatrixTransform ->
+    //   PagedLOD{[0, switch_px) -> inline Geode, [switch_px, FLT_MAX) -> `<root>_C1.osgb`};
+    // - `Data/<macro>/<id>_C1.osgb`: the whole child level inlined as one file
+    //   (Group -> MatrixTransform per child -> inline Geode), so OSG keeps drawing the parent until
+    //   that single file is resident instead of blanking every sibling that has not loaded yet.
+    // Every other node's geometry lives in its parent's aggregate file; leaf nodes have no file.
     //
     // Infers per-node PageStore offsets sequentially across `tree.nodes` from each node's maximum
     // non-negative `face_page` index + 1.

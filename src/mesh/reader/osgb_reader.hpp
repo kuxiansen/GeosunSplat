@@ -72,6 +72,12 @@ namespace geosun::splat::mesh {
         bool has_inline_range = false;
         float inline_range_min = 0.0f;
         float inline_range_max = 0.0f;
+        // Batches produced by the same MatrixTransform that owns this PagedLOD, i.e. the inline
+        // coarse geometry drawn while the external child is still paging in. OSG keeps exactly
+        // that sibling node visible until the paged file arrives, so a viewer must draw this
+        // slice (and only this slice) when the external child is not resident yet.
+        std::uint32_t inline_batch_first = 0;
+        std::uint32_t inline_batch_count = 0;
         std::vector<OsgbExternalChild> external_children;
     };
 

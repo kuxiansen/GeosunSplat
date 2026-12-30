@@ -91,12 +91,15 @@ if errorlevel 1 exit /b 1
 :build
 if "%DO_TEST%"=="1" goto :build_with_tests
 cmake --build "%BUILD%" --target GeosunSplat
-if errorlevel 1 exit /b 1
+rem Ninja surfaces a failed link as 0xFFFFFFFF, which cmd reports as ERRORLEVEL -1 and
+rem `if errorlevel 1` does not catch. Compare against 0 explicitly so a locked .exe can never
+rem fall through to the smoke test and print "Built" with a stale binary.
+if not "%ERRORLEVEL%"=="0" exit /b 1
 goto :smoke
 
 :build_with_tests
 cmake --build "%BUILD%" --target GeosunSplat geosunsplat_tests
-if errorlevel 1 exit /b 1
+if not "%ERRORLEVEL%"=="0" exit /b 1
 
 :smoke
 "%BUILD%\GeosunSplat.exe" --version
