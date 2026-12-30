@@ -12,6 +12,7 @@
 #include <stop_token>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace geosun::splat::mesh {
 
@@ -42,6 +43,10 @@ namespace geosun::splat::mesh {
         bool fill_small_holes = true;
         int max_hole_edges = 64;
         MeshProgressCallback progress;
+        // Gaussian centers (world space) used by the empty-space debris rule: non-large connected
+        // components sitting far from every center, far from the main structure and inside a void
+        // are dropped. Null disables the rule entirely (behaviour identical to the legacy cleanup).
+        const std::vector<glm::vec3>* splat_centers = nullptr;
     };
 
     struct MeshCleanupStats {
@@ -90,6 +95,8 @@ namespace geosun::splat::mesh {
 
     // Removes excess faces on non-manifold edges (>2 incident faces or duplicate directed half-edges)
     // and isolated components smaller than the configured thresholds, compacting all attributes together.
+    // When `cleanup_options` carries `splat_centers`, non-large components floating in empty space
+    // (no nearby Gaussian support, >= 1 m away from the main structure) are dropped as well.
     std::size_t remove_non_manifold_and_small_components(
         TriangleMesh& mesh,
         std::size_t min_component_faces,
@@ -97,7 +104,8 @@ namespace geosun::splat::mesh {
         std::unordered_set<std::uint64_t>* tracked_edges = nullptr,
         std::size_t* out_non_manifold_removed = nullptr,
         std::size_t* out_small_component_removed = nullptr,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        const MeshCleanupOptions* cleanup_options = nullptr);
 
     // Drops faces with any edge longer than edge_factor * ref_long and isolated connected
     // components (other than the largest) whose AABB diagonal is shorter than

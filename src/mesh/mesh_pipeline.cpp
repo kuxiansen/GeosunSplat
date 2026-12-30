@@ -20,6 +20,7 @@
 #include "mesh/io/tile_shard_store.hpp"
 #include "mesh/lod/mesh_clipper.hpp"
 #include "mesh/lod/quadtree_hlod.hpp"
+#include "mesh/mesh_input.hpp"
 #include "mesh/reader/ply_mesh_reader.hpp"
 #include "mesh/texture/page_store.hpp"
 #include "mesh/texture/texel_density.hpp"
@@ -419,6 +420,20 @@ namespace geosun::splat::mesh {
             return selected;
         }
 
+        // Copies Gaussian centers to host memory for the empty-space debris rule in mesh cleanup.
+        [[nodiscard]] std::vector<glm::vec3> copy_splat_centers_to_host(const core::SplatData& splats) {
+            std::vector<glm::vec3> centers;
+            const core::Tensor d_means =
+                splats.means().to(core::DataType::Float32).cpu().contiguous();
+            const std::vector<float> h_means = d_means.to_vector();
+            const std::size_t count = h_means.size() / 3u;
+            centers.resize(count);
+            for (std::size_t i = 0u; i < count; ++i) {
+                centers[i] = glm::vec3(h_means[3u * i], h_means[3u * i + 1u], h_means[3u * i + 2u]);
+            }
+            return centers;
+        }
+
         [[nodiscard]] std::expected<TileSpatialFilter, std::string> build_tile_spatial_filter(
             const MeshInputScene& scene,
             const float max_range) {
@@ -732,6 +747,23 @@ namespace geosun::splat::mesh {
                 topo_opts.relax_tangential = false;
                 topo_opts.smooth_surface = false;
                 topo_opts.fill_small_holes = false;
+                // Gaussian centers (filtered the same way as the extraction input) feed the debris
+                // rule that drops components floating in empty space.
+                std::vector<glm::vec3> splat_centers;
+                if (tile_scene.model && tile_scene.model->size() > 0u) {
+                    auto filtered =
+                        filter_splats_for_mesh(*tile_scene.model, tile_scene, settings.max_range);
+                    if (filtered) {
+                        splat_centers = copy_splat_centers_to_host(*filtered);
+                        topo_opts.splat_centers =
+                            splat_centers.empty() ? nullptr : &splat_centers;
+                    } else {
+                        LOG_WARN("Mesh: splat filtering failed on tile '{}', debris removal skipped: {}",
+                                 tile.id, filtered.error());
+                    }
+                } else {
+                    LOG_WARN("Mesh: no splats on tile '{}', debris removal skipped", tile.id);
+                }
                 auto topo_res = clean_mesh_geometry(halo_mesh, resolved_voxel, nullptr, topo_opts, stop);
                 if (!topo_res) {
                     return std::unexpected(topo_res.error());
@@ -1333,6 +1365,20 @@ namespace geosun::splat::mesh {
             topo_opts.smooth_surface = false;
             topo_opts.fill_small_holes = false;
             topo_opts.progress = progress;
+            // Gaussian centers (filtered the same way as the extraction input) feed the debris
+            // rule that drops components floating in empty space.
+            std::vector<glm::vec3> splat_centers;
+            if (scene.model && scene.model->size() > 0u) {
+                auto filtered = filter_splats_for_mesh(*scene.model, scene, settings.max_range);
+                if (filtered) {
+                    splat_centers = copy_splat_centers_to_host(*filtered);
+                    topo_opts.splat_centers = splat_centers.empty() ? nullptr : &splat_centers;
+                } else {
+                    LOG_WARN("Mesh: splat filtering failed, debris removal skipped: {}", filtered.error());
+                }
+            } else {
+                LOG_WARN("Mesh: no splats available, debris removal skipped");
+            }
             auto topo_res = clean_mesh_geometry(mesh, resolved_voxel, nullptr, topo_opts, stop);
             if (!topo_res) {
                 return std::unexpected(topo_res.error());

@@ -3,6 +3,7 @@
 
 #include "mesh/geometry/mesh_cleanup.hpp"
 
+#include "core/logger.hpp"
 #include "mesh/geometry/mesh_hole_fill.hpp"
 
 #include <algorithm>
@@ -13,7 +14,9 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -362,6 +365,459 @@ namespace geosun::splat::mesh {
                     out_normals[i] = glm::vec3(0.0f, 0.0f, 1.0f);
                 }
             }
+        }
+
+// --- Empty-space debris removal ---------------------------------------------------------
+        // A connected component is dropped when it floats in empty space: its vertices are far from
+        // every Gaussian center, far from the large structure, and sit inside a void with practically
+        // no points around them. Only non-large components ever get per-vertex queries.
+        constexpr std::size_t kDebrisMaxMainGridPoints = 1'000'000u;
+        constexpr std::size_t kDebrisMaxQueryVerts = 64u;
+        constexpr std::size_t kDebrisSpacingSamples = 100'000u;
+        constexpr float kDebrisGridCellM = 1.0f;
+        constexpr float kDebrisSearchRadiusM = 8.0f;
+        constexpr std::uint32_t kDebrisSpacingSeed = 20260101u;
+        // Offset ratio = median(vertex -> nearest Gaussian center distance) / spacing. The mesh is the
+        // boundary of an occupancy volume, so it always floats some distance away from the centers,
+        // and how far is scene dependent: measured 2.35 on ancient architecture (many pinned thin
+        // features) versus 3.89 on a basketball court (one huge flat plane whose surface can drift
+        // along its normal). The cut is therefore relative to the main structure's own measured
+        // offset, so "floating" means "at least 50% farther off than the real surface" everywhere.
+        constexpr float kDebrisRatioBaselineFactor = 1.5f;
+        // Lower bound for the baseline so an exactly fitting surface (measured baseline near zero,
+        // e.g. centers taken from the mesh's own vertices) cannot make the cut arbitrarily tight.
+        constexpr float kDebrisRatioBaselineFloor = 1.0f;
+        // Isolation from the main structure, expressed in point spacings so it follows the scene
+        // scale: a sheet closer than ~50 spacings (0.95 m on the ancient-architecture scene, 1.26 m
+        // on the basketball court) is surface-adjacent rather than debris.
+        constexpr float kDebrisIsolationSpacings = 50.0f;
+        // Void test: radius as a multiple of the measured point spacing, plus the maximum number of
+        // centers allowed inside it. <= 2 centers within 5 spacings (~6 cm on real data) means "no
+        // point cloud around here".
+        constexpr float kDebrisVoidRadiusPerSpacing = 5.0f;
+        constexpr float kDebrisMaxVoidCount = 2.0f;
+        // Support veto: the void test above uses a 5-spacing ball (~7.5 cm on real data), which is
+        // smaller than the offset between thin fins and the splat layer, so a real finial can look
+        // empty. The veto therefore probes a coarser, scene-relative box whose side is
+        // `kDebrisSupportSpanSpacings` point spacings, and compares its center count against the
+        // count a dense surface patch of that size would hold (span^2 centers). Anything above
+        // `kDebrisSupportDensityCut` of that reference is real geometry and is kept.
+        // Measured on a pagoda finial the void test rejected (ratio 5.2, count_R 2): 64 centers,
+        // i.e. 6% of the dense reference, while airborne sheets report 0-10 (<= 1%).
+        constexpr float kDebrisSupportSpanSpacings = 32.0f;
+        constexpr float kDebrisSupportDensityCut = 0.02f;
+        constexpr float kDebrisSupportCellsPerBox = 3.0f;
+
+        [[nodiscard]] CellCoord grid_cell_of(const glm::vec3& p, const float inv_cell) noexcept {
+            return CellCoord{
+                static_cast<std::int64_t>(std::floor(static_cast<double>(p.x) * static_cast<double>(inv_cell))),
+                static_cast<std::int64_t>(std::floor(static_cast<double>(p.y) * static_cast<double>(inv_cell))),
+                static_cast<std::int64_t>(std::floor(static_cast<double>(p.z) * static_cast<double>(inv_cell))),
+            };
+        }
+
+        // Two-level position grid (1 m fine cells plus `kDebrisSearchRadiusM` coarse cells) used for
+        // ring-expanding nearest-neighbour queries against Gaussian centers or mesh vertices.
+        struct PointHashGrid {
+            bool any = false;
+            std::vector<glm::vec3> points;
+            std::unordered_map<CellCoord, std::vector<std::uint32_t>, CellCoordHash> cells;
+            std::unordered_set<CellCoord, CellCoordHash> coarse_occupied;
+
+            void build(const std::vector<glm::vec3>& src, const std::size_t max_points) {
+                any = false;
+                points.clear();
+                cells.clear();
+                coarse_occupied.clear();
+                if (src.empty() || !(max_points > 0u)) {
+                    return;
+                }
+                const std::size_t stride =
+                    std::max<std::size_t>(1u, (src.size() + max_points - 1u) / max_points);
+                points.reserve(std::min(src.size(), max_points + 1u));
+                for (std::size_t i = 0u; i < src.size(); i += stride) {
+                    const glm::vec3& p = src[i];
+                    if (!is_finite_vec3(p)) {
+                        continue;
+                    }
+                    cells[grid_cell_of(p, 1.0f / kDebrisGridCellM)].push_back(
+                        static_cast<std::uint32_t>(points.size()));
+                    coarse_occupied.emplace(grid_cell_of(p, 1.0f / kDebrisSearchRadiusM));
+                    points.push_back(p);
+                }
+                any = !points.empty();
+            }
+
+            // Nearest stored point within `max_dist` metres, or +inf when nothing is that close.
+            // Candidates closer than `min_exclusive` are skipped, which lets the spacing estimate
+            // ignore the query point itself.
+            [[nodiscard]] float nearest_distance(const glm::vec3& p,
+                                                 const float max_dist,
+                                                 const float min_exclusive = -1.0f) const {
+                if (!any) {
+                    return std::numeric_limits<float>::infinity();
+                }
+                // Coarse rejection: with coarse cells as large as `max_dist`, any point closer than
+                // `max_dist` must live in the 3x3x3 coarse neighbourhood of `p`.
+                const CellCoord coarse_base = grid_cell_of(p, 1.0f / kDebrisSearchRadiusM);
+                bool coarse_hit = false;
+                for (std::int64_t dx = -1; dx <= 1 && !coarse_hit; ++dx) {
+                    for (std::int64_t dy = -1; dy <= 1 && !coarse_hit; ++dy) {
+                        for (std::int64_t dz = -1; dz <= 1; ++dz) {
+                            if (coarse_occupied.contains(
+                                    CellCoord{coarse_base.x + dx, coarse_base.y + dy, coarse_base.z + dz})) {
+                                coarse_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!coarse_hit) {
+                    return std::numeric_limits<float>::infinity();
+                }
+
+                const CellCoord base = grid_cell_of(p, 1.0f / kDebrisGridCellM);
+                const auto max_ring = static_cast<std::int64_t>(std::ceil(max_dist / kDebrisGridCellM));
+                float best = std::numeric_limits<float>::infinity();
+                for (std::int64_t r = 0; r <= max_ring; ++r) {
+                    // Cells at Chebyshev ring > r are at least r * cell away, so a hit closer than
+                    // that cannot be improved any more.
+                    if (best <= static_cast<float>(r) * kDebrisGridCellM) {
+                        break;
+                    }
+                    for (std::int64_t dx = -r; dx <= r; ++dx) {
+                        for (std::int64_t dy = -r; dy <= r; ++dy) {
+                            const std::int64_t adx = dx < 0 ? -dx : dx;
+                            const std::int64_t ady = dy < 0 ? -dy : dy;
+                            if (std::max(adx, ady) < r) {
+                                // Interior of the ring footprint: only the two z-faces are on the shell.
+                                best = scan_cell(base, dx, dy, -r, p, best, min_exclusive);
+                                best = scan_cell(base, dx, dy, r, p, best, min_exclusive);
+                            } else {
+                                for (std::int64_t dz = -r; dz <= r; ++dz) {
+                                    best = scan_cell(base, dx, dy, dz, p, best, min_exclusive);
+                                }
+                            }
+                        }
+                    }
+                }
+                return best;
+            }
+
+            [[nodiscard]] float scan_cell(const CellCoord& base,
+                                          const std::int64_t dx,
+                                          const std::int64_t dy,
+                                          const std::int64_t dz,
+                                          const glm::vec3& p,
+                                          const float best,
+                                          const float min_exclusive) const {
+                const auto it = cells.find(CellCoord{base.x + dx, base.y + dy, base.z + dz});
+                if (it == cells.end()) {
+                    return best;
+                }
+                float out = best;
+                for (const std::uint32_t idx : it->second) {
+                    const float d = glm::length(points[idx] - p);
+                    if (d > min_exclusive && d < out) {
+                        out = d;
+                    }
+                }
+                return out;
+            }
+        };
+
+        // Dedicated center-count grid whose cell edge equals the void radius R, so one vertex's center
+        // count is the sum over its 3x3x3 cell neighbourhood. Deliberately separate from the 1 m
+        // nearest-neighbour grid: reusing that grid would distort the counts.
+        struct CenterCountGrid {
+            float cell = 0.0f;
+            std::unordered_map<CellCoord, std::uint32_t, CellCoordHash> counts;
+
+            void build(const std::vector<glm::vec3>& centers, const float cell_size) {
+                cell = cell_size;
+                counts.clear();
+                if (!(cell > 0.0f) || centers.empty()) {
+                    return;
+                }
+                counts.reserve(centers.size());
+                for (const glm::vec3& c : centers) {
+                    if (is_finite_vec3(c)) {
+                        ++counts[grid_cell_of(c, 1.0f / cell)];
+                    }
+                }
+            }
+
+            [[nodiscard]] std::uint32_t count_near(const glm::vec3& p) const noexcept {
+                if (counts.empty() || !is_finite_vec3(p)) {
+                    return 0u;
+                }
+                const CellCoord base = grid_cell_of(p, 1.0f / cell);
+                std::uint32_t total = 0u;
+                for (std::int64_t dx = -1; dx <= 1; ++dx) {
+                    for (std::int64_t dy = -1; dy <= 1; ++dy) {
+                        for (std::int64_t dz = -1; dz <= 1; ++dz) {
+                            const auto it = counts.find(CellCoord{base.x + dx, base.y + dy, base.z + dz});
+                            if (it != counts.end()) {
+                                total += it->second;
+                            }
+                        }
+                    }
+                }
+                return total;
+            }
+        };
+
+        // Median of `samples` (reordered in place); 0 when nothing was sampled.
+        [[nodiscard]] float median_of(std::vector<float>& samples) {
+            if (samples.empty()) {
+                return 0.0f;
+            }
+            const std::size_t mid = samples.size() / 2u;
+            std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(mid), samples.end());
+            return samples[mid];
+        }
+
+        // Median distance from a Gaussian center to its nearest other center, sampled over up to
+        // `kDebrisSpacingSamples` centers with a fixed seed so results are reproducible. The query
+        // point itself is excluded through `min_exclusive`.
+        [[nodiscard]] float estimate_splat_spacing(
+            const std::vector<glm::vec3>& centers,
+            const PointHashGrid& grid) {
+            if (centers.empty() || !grid.any) {
+                return 0.0f;
+            }
+            const std::size_t take = std::min<std::size_t>(centers.size(), kDebrisSpacingSamples);
+            std::vector<std::uint32_t> order(centers.size());
+            std::iota(order.begin(), order.end(), 0u);
+            std::mt19937 rng(kDebrisSpacingSeed);
+            for (std::size_t i = 0u; i < take; ++i) {
+                std::uniform_int_distribution<std::size_t> pick(i, order.size() - 1u);
+                std::swap(order[i], order[pick(rng)]);
+            }
+            std::vector<float> nearest;
+            nearest.reserve(take);
+            for (std::size_t i = 0u; i < take; ++i) {
+                const glm::vec3& p = centers[order[i]];
+                if (!is_finite_vec3(p)) {
+                    continue;
+                }
+                const float d = grid.nearest_distance(p, kDebrisSearchRadiusM, /*min_exclusive=*/1e-6f);
+                if (std::isfinite(d)) {
+                    nearest.push_back(d);
+                }
+            }
+            return median_of(nearest);
+        }
+
+        struct DebrisRemovalSummary {
+            std::size_t components = 0u;
+            std::size_t faces = 0u;
+            float surface_baseline = 0.0f;
+        };
+
+        // Drops non-large connected components that float in empty space, updating `keep` in place.
+        // The center grid, the void-count grid, the 1 m support grid and the spacing estimate are
+        // built once per call, and every component is probed with at most `kDebrisMaxQueryVerts`
+        // evenly strided vertices.
+        [[nodiscard]] DebrisRemovalSummary remove_empty_space_debris(
+            const TriangleMesh& mesh,
+            std::vector<std::uint8_t>& keep,
+            const std::vector<std::int32_t>& comp_id,
+            const std::vector<std::size_t>& comp_faces,
+            const std::vector<glm::vec3>& centers,
+            const std::size_t num_faces,
+            const std::stop_token stop) {
+            DebrisRemovalSummary summary;
+            const std::size_t num_comps = comp_faces.size();
+            if (num_comps == 0u || centers.empty() || num_faces == 0u) {
+                return summary;
+            }
+
+            PointHashGrid splat_grid;
+            splat_grid.build(centers, centers.size());
+            const float spacing = estimate_splat_spacing(centers, splat_grid);
+            if (!(spacing > 0.0f)) {
+                return summary;
+            }
+            CenterCountGrid void_grid;
+            void_grid.build(centers, spacing * kDebrisVoidRadiusPerSpacing);
+            const float support_cell = spacing * kDebrisSupportSpanSpacings / kDebrisSupportCellsPerBox;
+            const float support_cut = kDebrisSupportDensityCut *
+                kDebrisSupportSpanSpacings * kDebrisSupportSpanSpacings;
+            const float isolation_cut = kDebrisIsolationSpacings * spacing;
+            CenterCountGrid support_grid;
+            support_grid.build(centers, support_cell);
+
+            // "Large" components form the main structure: >= max(1% of faces, 1000), same split as the
+            // small-component rule; they are never probed vertex by vertex.
+            const std::size_t large_faces_threshold =
+                std::max<std::size_t>(num_faces / 100u, 1000u);
+            std::vector<std::uint8_t> is_large(num_comps, 0u);
+            for (std::size_t c = 0u; c < num_comps; ++c) {
+                is_large[c] = (comp_faces[c] >= large_faces_threshold) ? 1u : 0u;
+            }
+
+            // Deduplicated vertex list per component. Faces already dropped by the small-component
+            // rule are skipped, so a component that is gone contributes nothing here.
+            std::vector<std::vector<std::uint32_t>> comp_verts(num_comps);
+            {
+                std::vector<std::int32_t> seen(mesh.vertices.size(), -1);
+                for (std::size_t fi = 0u; fi < num_faces; ++fi) {
+                    const std::int32_t cid = comp_id[fi];
+                    if (cid < 0 || keep[fi] == 0u) {
+                        continue;
+                    }
+                    auto& verts = comp_verts[static_cast<std::size_t>(cid)];
+                    for (const std::uint32_t v : {mesh.faces[fi].x, mesh.faces[fi].y, mesh.faces[fi].z}) {
+                        if (seen[v] == cid) {
+                            continue;
+                        }
+                        seen[v] = cid;
+                        verts.push_back(v);
+                    }
+                }
+            }
+
+            // Surface baseline: how far the main structure itself floats from the centers, in point
+            // spacings. Each large component contributes one median ratio, and the baseline is the
+            // median over those, so a single dominant face cannot set it.
+            float surface_baseline = 0.0f;
+            {
+                std::vector<std::pair<float, std::size_t>> large_ratios;
+                std::vector<float> samples;
+                for (std::size_t c = 0u; c < num_comps; ++c) {
+                    if (is_large[c] == 0u || comp_verts[c].empty()) {
+                        continue;
+                    }
+                    const auto& verts = comp_verts[c];
+                    const std::size_t stride = std::max<std::size_t>(
+                        1u, (verts.size() + kDebrisMaxQueryVerts - 1u) / kDebrisMaxQueryVerts);
+                    samples.clear();
+                    for (std::size_t vi = 0u; vi < verts.size(); vi += stride) {
+                        const glm::vec3& p = mesh.vertices[verts[vi]];
+                        if (!is_finite_vec3(p)) {
+                            continue;
+                        }
+                        const float d = splat_grid.nearest_distance(p, kDebrisSearchRadiusM);
+                        samples.push_back(std::isfinite(d) ? d : kDebrisSearchRadiusM);
+                    }
+                    if (!samples.empty()) {
+                        large_ratios.emplace_back(median_of(samples) / spacing, comp_faces[c]);
+                    }
+                }
+                // Face-weighted median: the baseline must describe the dominant structure's surface,
+                // not an average of unrelated large islands.
+                if (!large_ratios.empty()) {
+                    std::sort(large_ratios.begin(), large_ratios.end());
+                    std::size_t total = 0u;
+                    for (const auto& entry : large_ratios) {
+                        total += entry.second;
+                    }
+                    std::size_t accum = 0u;
+                    for (const auto& entry : large_ratios) {
+                        accum += entry.second;
+                        surface_baseline = entry.first;
+                        if (accum * 2u >= total) {
+                            break;
+                        }
+                    }
+                }
+            }
+            const float ratio_cut = kDebrisRatioBaselineFactor *
+                std::max(surface_baseline, kDebrisRatioBaselineFloor);
+            summary.surface_baseline = surface_baseline;
+
+            // Isolation reference: a strided sample of the large components, capped at one million
+            // points so the 2M-face main block never blows up the grid.
+            std::size_t large_verts_total = 0u;
+            for (std::size_t c = 0u; c < num_comps; ++c) {
+                if (is_large[c] != 0u) {
+                    large_verts_total += comp_verts[c].size();
+                }
+            }
+            std::vector<glm::vec3> main_points;
+            if (large_verts_total > 0u) {
+                const std::size_t main_stride = std::max<std::size_t>(
+                    1u, (large_verts_total + kDebrisMaxMainGridPoints - 1u) / kDebrisMaxMainGridPoints);
+                main_points.reserve(std::min(large_verts_total, kDebrisMaxMainGridPoints) + 1u);
+                std::size_t index = 0u;
+                for (std::size_t c = 0u; c < num_comps; ++c) {
+                    if (is_large[c] == 0u) {
+                        continue;
+                    }
+                    for (const std::uint32_t v : comp_verts[c]) {
+                        const glm::vec3& p = mesh.vertices[v];
+                        if ((index++ % main_stride) == 0u && is_finite_vec3(p)) {
+                            main_points.push_back(p);
+                        }
+                    }
+                }
+            }
+            PointHashGrid main_grid;
+            main_grid.build(main_points, kDebrisMaxMainGridPoints);
+            if (!main_grid.any) {
+                // No main structure means no isolation reference; keep every component.
+                return summary;
+            }
+
+            std::vector<std::uint8_t> drop(num_comps, 0u);
+            std::vector<float> dist_samples;
+            std::vector<float> count_samples;
+            std::vector<float> support_samples;
+            for (std::size_t c = 0u; c < num_comps; ++c) {
+                if ((c & 0x3FFu) == 0u && stop.stop_requested()) {
+                    break;
+                }
+                if (is_large[c] != 0u || comp_verts[c].empty()) {
+                    continue; // large = main structure, empty = already removed
+                }
+                const auto& verts = comp_verts[c];
+                const std::size_t query_stride = std::max<std::size_t>(
+                    1u, (verts.size() + kDebrisMaxQueryVerts - 1u) / kDebrisMaxQueryVerts);
+                dist_samples.clear();
+                count_samples.clear();
+                support_samples.clear();
+                float nearest_main = std::numeric_limits<float>::infinity();
+                for (std::size_t vi = 0u; vi < verts.size(); vi += query_stride) {
+                    const glm::vec3& p = mesh.vertices[verts[vi]];
+                    if (!is_finite_vec3(p)) {
+                        continue;
+                    }
+                    // A center beyond the search cap counts as "at the cap": far away either way.
+                    const float d = splat_grid.nearest_distance(p, kDebrisSearchRadiusM);
+                    dist_samples.push_back(std::isfinite(d) ? d : kDebrisSearchRadiusM);
+                    count_samples.push_back(static_cast<float>(void_grid.count_near(p)));
+                    support_samples.push_back(static_cast<float>(support_grid.count_near(p)));
+                    nearest_main = std::min(nearest_main,
+                                            main_grid.nearest_distance(p, kDebrisSearchRadiusM));
+                }
+                if (dist_samples.empty()) {
+                    continue;
+                }
+                const float ratio = median_of(dist_samples) / spacing;
+                const float d_main = std::isfinite(nearest_main) ? nearest_main : kDebrisSearchRadiusM;
+                const float count_nearby = median_of(count_samples);
+                const float support = median_of(support_samples);
+                if (ratio >= ratio_cut && d_main >= isolation_cut &&
+                    count_nearby <= kDebrisMaxVoidCount && support <= support_cut) {
+                    drop[c] = 1u;
+                }
+            }
+
+            for (std::size_t fi = 0u; fi < num_faces; ++fi) {
+                const std::int32_t cid = comp_id[fi];
+                if (cid < 0 || keep[fi] == 0u || drop[static_cast<std::size_t>(cid)] == 0u) {
+                    continue;
+                }
+                keep[fi] = 0u;
+                ++summary.faces;
+            }
+            for (std::size_t c = 0u; c < num_comps; ++c) {
+                if (drop[c] != 0u) {
+                    ++summary.components;
+                }
+            }
+            return summary;
         }
 
     } // namespace
@@ -732,7 +1188,8 @@ namespace geosun::splat::mesh {
         std::unordered_set<std::uint64_t>* tracked_edges,
         std::size_t* out_non_manifold_removed,
         std::size_t* out_small_component_removed,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const MeshCleanupOptions* cleanup_options) {
         if (out_non_manifold_removed != nullptr) {
             *out_non_manifold_removed = 0u;
         }
@@ -811,7 +1268,12 @@ namespace geosun::splat::mesh {
         }
 
         std::size_t comp_removed = 0u;
-        if (min_component_faces > 0u || min_component_area > 0.0f) {
+        // Empty-space debris removal reuses the same connected-component labelling and runs right
+        // after the small-component rule; it only ever drops non-large components.
+        const std::vector<glm::vec3>* splat_centers =
+            (cleanup_options != nullptr) ? cleanup_options->splat_centers : nullptr;
+        const bool debris_enabled = splat_centers != nullptr && !splat_centers->empty();
+        if (min_component_faces > 0u || min_component_area > 0.0f || debris_enabled) {
             const CsrGraph v2f = build_vertex_to_face_csr(mesh);
             std::vector<std::int32_t> comp_id(nf, -1);
             std::vector<std::size_t> comp_faces;
@@ -869,6 +1331,31 @@ namespace geosun::splat::mesh {
                 if (drop_faces || drop_area) {
                     keep[fi] = 0u;
                     ++comp_removed;
+                }
+            }
+
+            if (debris_enabled) {
+                const DebrisRemovalSummary debris = remove_empty_space_debris(
+                    mesh, keep, comp_id, comp_faces, *splat_centers, nf, stop);
+                comp_removed += debris.faces;
+                if (debris.components > 0u) {
+                    LOG_INFO("Mesh: debris removal dropped {} components / {} faces "
+                             "(empty-space, surface baseline {:.2f} spacings, ratio>={:.2f}, "
+                             ">={:.0f} spacings from structure, "
+                             "<={:.0f} splats within {:.0f} spacings, "
+                             "<={:.1f} splats within a {:.0f}-spacing box)",
+                             debris.components, debris.faces,
+                             static_cast<double>(debris.surface_baseline),
+                             static_cast<double>(kDebrisRatioBaselineFactor *
+                                                 std::max(debris.surface_baseline,
+                                                          kDebrisRatioBaselineFloor)),
+                             static_cast<double>(kDebrisIsolationSpacings),
+                             static_cast<double>(kDebrisMaxVoidCount),
+                             static_cast<double>(kDebrisVoidRadiusPerSpacing),
+                             static_cast<double>(kDebrisSupportDensityCut *
+                                                 kDebrisSupportSpanSpacings *
+                                                 kDebrisSupportSpanSpacings),
+                             static_cast<double>(kDebrisSupportSpanSpacings));
                 }
             }
         }
@@ -1323,7 +1810,8 @@ namespace geosun::splat::mesh {
             rim_ptr != nullptr ? &tracked_rim : nullptr,
             &stats.removed_non_manifold_faces,
             &stats.removed_small_component_faces,
-            stop);
+            stop,
+            &options);
         if (stop.stop_requested()) {
             return std::unexpected("Cancelled during mesh cleanup");
         }

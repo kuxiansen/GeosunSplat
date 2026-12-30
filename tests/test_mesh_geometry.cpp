@@ -1403,6 +1403,52 @@ namespace {
         EXPECT_EQ(grid.faces.size(), healthy_faces);
     }
 
+    TEST(MeshCleanupTest, EmptySpaceDebrisRemovalDropsOnlyFarFloatingBlocks) {
+        // A large closed sphere (2048 faces >= max(1% of faces, 1000)) plus two 32-face blocks: one
+        // glued ~0.1 m to the surface (must survive) and one floating ~17 m away where no Gaussian
+        // center exists (must be dropped by the empty-space rule).
+        const mesh::TriangleMesh block = make_subdivided_octahedron_sphere(1);
+        ASSERT_EQ(block.faces.size(), 32u);
+        const mesh::TriangleMesh sphere = make_subdivided_octahedron_sphere(4);
+        const std::size_t large_faces = sphere.faces.size();
+        ASSERT_EQ(large_faces, 2048u);
+
+        auto append_block = [](mesh::TriangleMesh& out, const mesh::TriangleMesh& src,
+                               const float scale, const glm::vec3& offset) {
+            const auto base = static_cast<std::uint32_t>(out.vertices.size());
+            for (const glm::vec3& v : src.vertices) {
+                out.vertices.push_back(v * scale + offset);
+            }
+            for (const glm::uvec3& f : src.faces) {
+                out.faces.emplace_back(base + f.x, base + f.y, base + f.z);
+            }
+        };
+        auto build_mesh = [&]() {
+            mesh::TriangleMesh m = sphere;
+            append_block(m, block, 0.005f, glm::vec3(1.1f, 0.0f, 0.0f));
+            append_block(m, block, 0.005f, glm::vec3(-10.0f, -10.0f, -10.0f));
+            return m;
+        };
+
+        mesh::TriangleMesh m = build_mesh();
+        ASSERT_EQ(m.faces.size(), large_faces + 64u);
+        // Centers = the large sphere's own vertices: the spacing estimate is the surface vertex
+        // spacing (~0.09 m), the near block stays within one spacing and the far block has nothing.
+        const std::vector<glm::vec3> centers = sphere.vertices;
+
+        mesh::MeshCleanupOptions opts;
+        opts.splat_centers = &centers;
+        const std::size_t removed =
+            mesh::remove_non_manifold_and_small_components(m, 0u, 0.0f, nullptr, nullptr, nullptr, {}, &opts);
+        EXPECT_EQ(removed, 32u);
+        EXPECT_EQ(m.faces.size(), large_faces + 64u - 32u);
+
+        // Without Gaussian centers the rule must be completely inert (legacy behaviour).
+        mesh::TriangleMesh untouched = build_mesh();
+        EXPECT_EQ(mesh::remove_non_manifold_and_small_components(untouched, 0u, 0.0f), 0u);
+        EXPECT_EQ(untouched.faces.size(), large_faces + 64u);
+    }
+
     TEST(PlyWriterTest, RejectsMismatchedNormalsAndColors) {
         namespace fs = std::filesystem;
         namespace nfs = geosun::splat::core::native_fs;
